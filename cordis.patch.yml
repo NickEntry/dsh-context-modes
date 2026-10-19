@@ -1,0 +1,65 @@
+# dsh-context-modes bundle patch
+#
+# 插入一行插件。配置项全部可在 profile 的 cordis.patch.yml 里按 id 覆盖
+# （覆盖时须整块重写 config，patch 不做深合并）。
+
+- insert:
+    - id: context-modes
+      name: 'dsh-context-modes'
+      inject: [systemPrompt, tools]
+      config:
+        # 模式：1 全量保留 | 2 规则路由
+        # 也可用 ctx_mode 工具在运行时切换（切换只影响本会话，不写盘）。
+        mode: 1
+
+        # 运行时切换是否允许（false 时 ctx_mode 只读）
+        allowRuntimeSwitch: true
+
+        # 数据目录。留空则用 $DSH_HOME/context-modes，$DSH_HOME 也缺失时退到 ~/.dsh/context-modes
+        dataDir: ''
+
+        # ---- 世界书（kelivo JSON 格式）----
+        worldbook:
+          enabled: true
+          # 世界书文件路径。数组可挂多本，后者按条目覆盖前者（条目级去重按 name+position）
+          paths: []
+          # 是否把条目注入 system prompt / 历史（关闭时只做只读探针，不注入）
+          inject: true
+          # 关键词扫描时回看的消息条数上限（条目自身的 scanDepth 再在其上收窄）
+          defaultScanDepth: 4
+          # 未命名条目的兜底名
+          unnamedLabel: '(未命名条目)'
+
+        # ---- 模式 1：溢出安全阀 ----
+        mode1:
+          # 触发强制压缩的用量比例
+          hardLimitRatio: 0.9
+          # 触发紧急处理的比例（记为 context-overflow 而非 pressure）
+          emergencyRatio: 0.98
+          # 有 ctx.compaction 时是否委托它做压力压缩
+          delegateCompaction: true
+          # 宿主不报窗口时的兜底窗口值（0 = 不兜底，安全阀不生效）
+          assumedWindow: 0
+
+        # ---- 模式 2：规则路由 ----
+        mode2:
+          # 以下三个阈值是建议初值，必须按实际任务实测调整
+          smallThreshold: 2000
+          largeThreshold: 8000
+          hugeThreshold: 32000
+          # F2 保留的头尾长度（字符）
+          truncateHead: 1000
+          truncateTail: 1000
+          # 指针里的描述长度上限
+          descriptorMax: 60
+          # 是否注入任务锚点（压缩后必须补一条当前任务陈述）
+          injectAnchor: true
+          # 未命中任何规则时的默认形态：F1 或 F2
+          defaultForm: F1
+
+        # 计量与日志
+        metrics:
+          # 是否记录计量（写入 $dataDir/metrics.jsonl 由宿主侧扩展决定）
+          enabled: true
+          # 估算 token 的字符 / token 比（无 tokenizer 时的粗略估算）
+          charsPerToken: 3.5

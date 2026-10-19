@@ -1,0 +1,18 @@
+# 依赖与构建产物
+node_modules/
+*.tgz
+dist/
+
+# 编辑器与系统
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# 运行时数据（插件默认写 $DSH_HOME/context-modes，此处兜底）
+archive/
+*.jsonl
+!test/fixtures/*.json
+
+# 日志
+*.log

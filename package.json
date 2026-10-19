@@ -1,0 +1,42 @@
+{
+  "name": "dsh-context-modes",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness 插件：上下文管理模式（全量保留 / 规则路由）+ 世界书（kelivo JSON 格式）。",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./lorebook": "./lib/lorebook.js",
+    "./modes": "./lib/modes.js",
+    "./router": "./lib/router.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "context-management",
+    "lorebook",
+    "worldbook"
+  ],
+  "scripts": {
+    "test": "node test/run-tests.mjs && node test/verify-delegation.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dshTarget": "0.2.0-rc.2"
+}
