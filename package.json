@@ -1,13 +1,15 @@
 {
   "name": "dsh-context-modes",
-  "version": "0.1.0",
-  "description": "DeepSeek Harness 插件：上下文管理模式（全量保留 / 规则路由）+ 世界书（kelivo JSON 格式）。",
+  "version": "0.2.0",
+  "description": "DeepSeek Harness 插件：上下文管理模式（全量保留 / 规则路由）+ 可配置水位线与确定性截断 + 世界书（kelivo JSON 格式）。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": {
       "default": "./lib/index.js"
     },
+    "./watermark": "./lib/watermark.js",
+    "./extractive": "./lib/extractive.js",
     "./lorebook": "./lib/lorebook.js",
     "./modes": "./lib/modes.js",
     "./router": "./lib/router.js",
@@ -24,11 +26,14 @@
     "dsh-plugin",
     "deepseek-harness",
     "context-management",
+    "context-compaction",
+    "watermark",
+    "tool-result-pruning",
     "lorebook",
     "worldbook"
   ],
   "scripts": {
-    "test": "node test/run-tests.mjs && node test/verify-delegation.mjs"
+    "test": "node test/run-tests.mjs && node test/verify-delegation.mjs && node test/verify-watermark.mjs"
   },
   "engines": {
     "node": ">=18"
@@ -38,5 +43,6 @@
       "patch": "./cordis.patch.yml"
     }
   },
-  "dshTarget": "0.2.0-rc.2"
+  "dshTarget": "0.2.1-rc.2",
+  "dshTargetRange": ">=0.2.0-rc.2 <0.2.2"
 }

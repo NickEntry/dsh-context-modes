@@ -57,6 +57,40 @@
           # 未命中任何规则时的默认形态：F1 或 F2
           defaultForm: F1
 
+        # ---- 压缩水位线（两档模式通用）----
+        # 先做确定性截断（不调模型），压不下去才委托宿主的压缩后端。
+        watermark:
+          # 触发确定性截断的比例（用量 / 窗口）
+          pruneRatio: 0.7
+          # 触发委托压缩的比例；留空则退回 mode1.hardLimitRatio
+          compactRatio: null
+          # 紧急档，委托时标记为 context-overflow；留空则退回 mode1.emergencyRatio
+          emergencyRatio: null
+          # 一次截断至少要省下的比例，省不到只记告警（提示调水位线，不改行为）
+          minGainRatio: 0.02
+          # 取数方式：auto（优先宿主 token meter，失败退回字符估算）/ meter / estimate
+          measure: auto
+          # 模式 2 是否允许委托宿主做摘要式压缩（默认不允许：本模式承诺全程 extractive）
+          delegateInMode2: false
+          # 哪几档启用
+          modes:
+            1: true
+            2: true
+
+        # ---- 压缩后端 ----
+        # extractive：ctx.compaction 空着时由本插件接管，产出提取式检查点（头+省略标记+尾），不调模型
+        # host：不接管，用宿主自带的
+        # off：什么都不做
+        backend:
+          compaction: extractive
+          # 以下字段原样透传给宿主后端（键名与宿主一致），null 表示用宿主的默认值
+          thresholdRatio: null
+          headroomTokens: null
+          retainRatio: null
+          retainTokens: null
+          maxTokens: null
+          auto: null
+
         # 计量与日志
         metrics:
           # 是否记录计量（写入 $dataDir/metrics.jsonl 由宿主侧扩展决定）

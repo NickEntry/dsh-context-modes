@@ -183,7 +183,7 @@ section('A. 模式 1 安全阀委托形状')
   }
   ok('compactIfNeeded 抛错时不冒泡到宿主', threw === null, threw?.message)
   const status = await callTool(h.tools, 'ctx_status', {}, { agent })
-  ok('压缩失败被记为告警并在状态里可见', status.includes('安全阀压缩失败'), status.split('\n').filter((l) => l.includes('!')).join(' | '))
+  ok('压缩失败被记为告警并在状态里可见', status.includes('压缩委托失败'), status.split('\n').filter((l) => l.includes('!')).join(' | '))
 }
 
 {
