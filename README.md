@@ -496,3 +496,53 @@ npm 上 `@deepseek-ai/dsh` 的 `latest` 是 `0.2.1-rc.5`，`alpha` 是 `0.2.2-al
 ## 11. 许可
 
 MIT，见 [LICENSE](./LICENSE)。
+
+---
+
+## 附录 A：安装命令的正确写法（实测踩坑）
+
+`dsh plugin --profile web add <spec>` 在 profile 目录是 pnpm workspace 根时会失败：
+
+```
+ERR_PNPM_ADDING_TO_ROOT
+```
+
+原因在 dsh 侧：`@deepseek-ai/dsh-plugin-manager` 的 `runProfilePnpm()` 直接 `execa('pnpm', [...options.args, ...args])`，**参数里没有 `-w`**。（我核对的是 0.2.1-rc.2 的包；本机如果是别的版本，未必逐字相同。）profile 目录由 dsh 自己初始化成 workspace 根，所以这条命令对自家目录反而用不了。
+
+**等价的写法**（在 profile 目录里执行）：
+
+```sh
+cd ~/.dsh/profiles/web
+pnpm add -w --save-prod github:NickEntry/dsh-context-modes
+```
+
+然后把包名追加进同一目录 `package.json` 的 `dsh.profile.bundles` 数组末尾，重启宿主。
+
+还有一条只对**带 `prepare` 脚本**的 git 插件成立：pnpm 9 在无 tty 时不打印「要放行的构建键」，dsh 的报错提示就卡在拿不到那个键。本插件没有 `prepare`，不触发这条。
+
+验证：
+
+```sh
+dsh --profile web --dump-config      # 输出里应有 "# == dsh-context-modes" 一层
+```
+
+**若某个 profile 因为别的 bundle 报错而整份配置为空**，那是那个 bundle 的问题，与本插件无关：dsh 0.1.5-rc.1 起要求列在 `dsh.profile.bundles` 里的包必须在 `package.json` 里声明 `dsh.bundle.patch` 清单，缺了会让整个 profile 装配失败。要么给它补声明，要么把它从 bundles 里移除。
+
+---
+
+## 附录 B：0.1.5-rc.1（旧宿主）上有什么、缺什么
+
+按 npm 上 0.1.5-rc.1 的包逐个核对过符号与签名：
+
+| 需要的通道 | 0.1.5-rc.1 | 0.2.1-rc.2 |
+|---|---|---|
+| `compaction.compactIfNeeded / compactNow / compactRegion` | ✅ 签名逐字相同 | ✅ |
+| `BasicCompactionEngine.summarize()` 子类钩子 | ✅ | ✅ |
+| `toolResultPruner.pruneSession` | ✅ | ✅ |
+| `tokenMeter.measure(session, requestHeader?)` | ✅ 签名相同 | ✅ |
+| `tools/post-execute`（写入时刻路由） | ✅ 签名相同 | ✅ |
+| `agent/pre-step` 载荷 / `agent.inject` | ✅ | ✅ |
+| `session.surface.replaceGeneration` | ✅ | ✅ |
+| 后端配置里的 `headroomTokens` | ❌ 没有这个键 | ✅ |
+
+所以 0.1.5-rc.1 上：水位线、确定性截断、委托压缩、写入时刻路由都能跑；**只有 `backend.headroomTokens` 这个透传键传不过去**（插件现在会跳过 null，不会因此构造失败）。提取式后端也在 0.1.5-rc.1 的真实包上验过一遍（`DSH_PKGS=<0.1.5 的包树>`）。
