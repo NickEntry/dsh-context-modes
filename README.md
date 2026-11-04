@@ -445,9 +445,15 @@ DSH_PKGS=/path/to/host node test/verify-watermark.mjs
 
 npm 上 `@deepseek-ai/dsh` 的 `latest` 是 `0.2.1-rc.5`，`alpha` 是 `0.2.2-alpha.3`。
 
-**本插件的目标版本**：`package.json` 里 `dshTarget: 0.2.1-rc.2`（实际验证过的那个），`dshTargetRange: >=0.2.0-rc.2 <0.2.2`。两个手机项目分别锁在 rc.2 和 rc.4，都落在这个区间里。
+**本插件的目标版本**：`package.json` 里 `engines.dsh: ^0.2.1-rc.2`（= `>=0.2.1-rc.2 <0.3.0`）。两个手机项目分别锁在 rc.2 和 rc.4，都落在这个区间里。
 
-**为什么锚在 0.2.1 而不是 0.2.0**：水位线依赖的三个服务（`ctx.tokenMeter.measure`、`ctx.toolResultPruner.pruneSession`、`ctx.compaction.compactIfNeeded`）以及 `compaction/*` 事件、`session.surface.replaceGeneration`，都是照着 **0.2.1-rc.2 的包**逐条核对过的（`d.ts` 与 `lib/*.js` 都读过）。`0.2.0-rc.2` 只是软下限：所有服务探测都是存在性判断，缺哪一条就跳过哪一档并在 `ctx_status` 里写明，不会因为缺服务让插件挂掉。
+这个字段是**宿主真的会读的那一个**：`dsh-app-boot` 的兼容性预检先看 `engines.dsh`（有它就只看它），没有才退到 `@deepseek-ai/dsh*` 的 peerDependencies；不满足的行会被 `disabled` 掉，并给出 `dsh plugin allow-version` 的豁免入口。`package.json` 里的 `dshTarget` 只是给人看的（也许有第三方 App 的插件市场会读），宿主不读它——**别把它当成兼容声明**。
+
+**写这个区间有个坑，我踩了一次**：`>=0.2.0-rc.2 <0.2.2` 看上去完全正确，实际会把 `0.2.1-rc.2 / rc.4 / rc.5` 全部判成不兼容。原因是 semver 的预发布规则——预发布版本只有在区间里存在**同一个 major.minor.patch** 的预发布比较器时才满足，而那个区间里唯一的预发布比较器在 `0.2.0`。`^0.2.1-rc.2` 才落在 `0.2.1` 这个元组上。这条是拿宿主用的同一个 `semver`（7.8.5）逐个版本跑出来的，不是推理。
+
+代价：`0.2.2-alpha.*` 会被判为不兼容（那是没验过的版本，判成不兼容是对的）。要在 alpha 上试，用 `dsh plugin allow-version` 显式豁免，或者把区间改成 `^0.2.1-rc.2 || ^0.2.2-0`。
+
+**为什么锚在 0.2.1 而不是 0.2.0**：水位线依赖的三个服务（`ctx.tokenMeter.measure`、`ctx.toolResultPruner.pruneSession`、`ctx.compaction.compactIfNeeded`）以及 `compaction/*` 事件、`session.surface.replaceGeneration`，都是照着 **0.2.1-rc.2 的包**逐条核对过的（`d.ts` 与 `lib/*.js` 都读过）。代码里的探测是存在性的（缺哪一条就跳过哪一档并在 `ctx_status` 里写明），但清单上 `0.2.0-rc.2` 会被判为不兼容——没验过就不声称支持。
 
 **升级到 rc.4 / rc.5 的代价**：实测**零**。把 `dsh-compaction`、`dsh-compaction-basic`、`dsh-compaction-tool-result-pruner`、`dsh-token-meter` 四个包的 `0.2.1-rc.2` 与 `0.2.1-rc.5` 摊开对比，`lib/types/*.d.ts` 与 `lib/index.js` 全部逐字节相同 —— 也就是说这条路上的接口和实现在这两个 rc 之间没有动过。两个 App 锁的 rc.2 与 rc.4 都在这条线上。
 

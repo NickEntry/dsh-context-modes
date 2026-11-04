@@ -36,7 +36,8 @@
     "test": "node test/run-tests.mjs && node test/verify-delegation.mjs && node test/verify-watermark.mjs"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=18",
+    "dsh": "^0.2.1-rc.2"
   },
   "dsh": {
     "bundle": {
