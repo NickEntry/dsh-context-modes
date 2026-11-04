@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-modes",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "DeepSeek Harness 插件：上下文管理模式（全量保留 / 规则路由）+ 可配置水位线与确定性截断 + 世界书（kelivo JSON 格式）。",
   "type": "module",
   "main": "lib/index.js",
@@ -37,7 +37,7 @@
   },
   "engines": {
     "node": ">=18",
-    "dsh": "^0.1.5-rc.1 || ^0.2.0-rc.2 || ^0.2.1-rc.2"
+    "dsh": "^0.1.5-rc.1 || ^0.2.0-rc.2 || ^0.2.1-rc.2 || ^0.2.2-alpha.3"
   },
   "dsh": {
     "bundle": {

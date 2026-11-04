@@ -426,7 +426,9 @@ DSH_PKGS=/path/to/host node test/verify-watermark.mjs
 
 ### 7.1 验证等级说明（诚实标注）
 
-上面三个套件共 **228 项**，是 **Level 3–4（工具执行 + 自动化验证）**：逻辑在 Node 里真的跑过，委托调用的参数形状被断言过，发布物内容也被扫描过。设了 `DSH_PKGS` 时其中 55 项里有一节是拿**真的 0.2.1-rc.2 宿主包**跑的（继承、接管、返回形状）。
+打底 **218 项**（147 + 26 + 45），是 **Level 3–4（工具执行 + 自动化验证）**：逻辑在 Node 里真的跑过，委托调用的参数形状被断言过，发布物内容也被扫描过。
+
+把 `DSH_PKGS` 指到一棵真宿主包树时再加 11 项：拿真类跑「继承 / 接管 / `summarize()` 返回形状 / 检查点比原文小」。那棵树里还带 `semver` 时再加 2 项：用宿主同一份 semver 核对 `engines.dsh` 该放行的放行、该挡的挡住。已经在三棵树上跑过：`0.1.5-rc.1`、`0.2.1-rc.2`、`0.2.2-rc.1`。
 
 **它们不是 Level 5（运行时验证）**：开发机上没有能跑起来的 dsh 宿主，也没有 `dsh` CLI，所以**「插件能被 DSH 真正加载并跑通一次会话」尚未验证**。要升到 Level 5，需要在装有 dsh 的机器上执行 §1.1 的安装步骤，并确认 `--dump-config` 出现该层、宿主启动日志出现 `已加载｜模式=…｜水位线=on`。
 
@@ -443,35 +445,54 @@ DSH_PKGS=/path/to/host node test/verify-watermark.mjs
 | [DSH Mobile](https://github.com/Soodok/Deepseek-Harness-Local-Android)（仓库名 `Deepseek-Harness-Local-Android`） | `Soodok` | `0.2.1-rc.2` | bionic Node 打进 APK，不套容器 |
 | [dsh-go](https://github.com/ccch1mneyyy/dsh-go) | `ccch1mneyyy` | `0.2.1-rc.4`（`runtime/build-runtime.sh` 里的 `DSH_VERSION`） | PRoot + Ubuntu 24.04 里的 Node |
 
-npm 上 `@deepseek-ai/dsh` 的 `latest` 是 `0.2.1-rc.5`，`alpha` 是 `0.2.2-alpha.3`。
+npm 上 `@deepseek-ai/dsh` 现在三条线并存：`next` = **`0.2.2-rc.1`**、`latest` = `0.2.1-rc.5`、`alpha` = `0.2.2-alpha.3`。**桌面端和网页端跑的是同一个包**，装到哪条线取决于它自己更新到哪一步，所以插件得同时覆盖这三条。
 
-**本插件的目标版本**：`package.json` 里 `engines.dsh: ^0.2.1-rc.2`（= `>=0.2.1-rc.2 <0.3.0`）。两个手机项目分别锁在 rc.2 和 rc.4，都落在这个区间里。
+**本插件的声明**：
 
-这个字段是**宿主真的会读的那一个**：`dsh-app-boot` 的兼容性预检先看 `engines.dsh`（有它就只看它），没有才退到 `@deepseek-ai/dsh*` 的 peerDependencies；不满足的行会被 `disabled` 掉，并给出 `dsh plugin allow-version` 的豁免入口。`package.json` 里的 `dshTarget` 只是给人看的（也许有第三方 App 的插件市场会读），宿主不读它——**别把它当成兼容声明**。
+```
+engines.dsh: ^0.1.5-rc.1 || ^0.2.0-rc.2 || ^0.2.1-rc.2 || ^0.2.2-alpha.3
+```
 
-**写这个区间有个坑，我踩了一次**：`>=0.2.0-rc.2 <0.2.2` 看上去完全正确，实际会把 `0.2.1-rc.2 / rc.4 / rc.5` 全部判成不兼容。原因是 semver 的预发布规则——预发布版本只有在区间里存在**同一个 major.minor.patch** 的预发布比较器时才满足，而那个区间里唯一的预发布比较器在 `0.2.0`。`^0.2.1-rc.2` 才落在 `0.2.1` 这个元组上。这条是拿宿主用的同一个 `semver`（7.8.5）逐个版本跑出来的，不是推理。
+逐版本实算（用宿主自己那份 `semver` 7.8.5）：
 
-代价：`0.2.2-alpha.*` 会被判为不兼容（那是没验过的版本，判成不兼容是对的）。要在 alpha 上试，用 `dsh plugin allow-version` 显式豁免，或者把区间改成 `^0.2.1-rc.2 || ^0.2.2-0`。
+| 版本 | 结果 |
+|---|---|
+| `0.1.5-rc.1` / `0.1.5` / `0.1.6` | 放行 |
+| `0.2.0-rc.2` / `0.2.0` | 放行 |
+| `0.2.1-rc.2` / `rc.4` / `rc.5` / `0.2.1` | 放行 |
+| `0.2.2-alpha.3` / `0.2.2-rc.1` / `0.2.2` | 放行 |
+| `0.2.3` 起的正式版（`<0.3.0`） | 放行 |
+| `0.1.4` / `0.2.0-rc.1` / `0.2.1-rc.1` / `0.2.3-rc.1` / `0.3.0` | 挡掉 |
 
-**为什么锚在 0.2.1 而不是 0.2.0**：水位线依赖的三个服务（`ctx.tokenMeter.measure`、`ctx.toolResultPruner.pruneSession`、`ctx.compaction.compactIfNeeded`）以及 `compaction/*` 事件、`session.surface.replaceGeneration`，都是照着 **0.2.1-rc.2 的包**逐条核对过的（`d.ts` 与 `lib/*.js` 都读过）。代码里的探测是存在性的（缺哪一条就跳过哪一档并在 `ctx_status` 里写明），但清单上 `0.2.0-rc.2` 会被判为不兼容——没验过就不声称支持。
+**为什么写成四段 `^` 串起来**：semver 规定预发布版本只有在区间里存在**同一个 major.minor.patch** 的预发布比较器时才满足。`>=0.2.0-rc.2 <0.2.2` 看上去完全正确，实际会把 `0.2.1-rc.2/rc.4/rc.5` 全部判成不兼容；`^0.2.1-rc.2` 又够不着 `0.2.2-alpha.3`。每个要覆盖的预发布元组都得有自己那一段。这条是拿宿主用的同一个 `semver` 逐个版本跑出来的，不是推理。
 
-**升级到 rc.4 / rc.5 的代价**：实测**零**。把 `dsh-compaction`、`dsh-compaction-basic`、`dsh-compaction-tool-result-pruner`、`dsh-token-meter` 四个包的 `0.2.1-rc.2` 与 `0.2.1-rc.5` 摊开对比，`lib/types/*.d.ts` 与 `lib/index.js` 全部逐字节相同 —— 也就是说这条路上的接口和实现在这两个 rc 之间没有动过。两个 App 锁的 rc.2 与 rc.4 都在这条线上。
+**已知边角**：`0.2.3-rc.1` 这种「下一段的预发布」会被挡掉，而同一线的正式版 `0.2.3` 放行——同一个规则的下游表现，不是笔误。真要在那种版本上跑，用 `dsh plugin allow-version` 显式豁免。
+
+**三条线上的实测对齐情况**（把 `dsh-compaction`、`dsh-compaction-basic`、`dsh-compaction-tool-result-pruner`、`dsh-token-meter` 四个包摊开逐文件比）：
+
+- `0.2.1-rc.2` ↔ `0.2.1-rc.5`：`lib/types/*.d.ts` 与 `lib/index.js` **逐字节相同**
+- `0.2.1-rc.2` ↔ `0.2.2-rc.1`：压缩 seam 与 pruner **逐字节相同**；`compaction-basic` 与 `token-meter` 有差异，但都落在**文档注释与 private 成员**上——我们要用的 `protected summarize(input, agent, signal?)`、`measure(session, requestHeader?)`、`TokenMeasurement.totalTokens / baseline` 一字未动。另外 `0.2.2-rc.1` 的 token meter 多了一种 `baseline.kind === 'none'`，插件把它单独标成 `meter/no-baseline`，不再和 `meter/heuristic` 混成一句
+- `0.1.5-rc.1`：符号与签名全在（见附录 B），只是没有 `headroomTokens` 这个键
+
+**为什么清单里有 0.1.5-rc.1**：本机 Desktop 宿主就是它，而它在旧声明下会被预检 `disabled`。放行它的依据是逐符号核对 + 在 0.1.5-rc.1 的真包上跑通提取式后端的接管（§7 第三套件），不是"看着像能跑"。
 
 真要复核，把 `DSH_PKGS` 指到某个版本的 `node_modules` 跑一遍 §7 的第三套件即可，几分钟的事。
 
 **不要用 fork 当基准。** 这两个手机项目都各自带补丁（dsh-go 甚至有 `runtime/patches/pins.json`，版本对不上直接构建失败），但它们补的是运行层，不是 dsh 的插件接口。判断兼容性看官方 npm 包的版本，不看 App 的版本号。
 
-### 8.1 在手机上装
+### 8.1 装在哪
 
-两个 App 的插件入口不一样，但装的是同一个包：
+桌面端 / 网页端 / 手机端装的是同一个包，只是入口不同：
 
-1. DSH Mobile：设置 → 扩展 → **社区插件** → 搜 `dsh-context-modes` → 安装（它按兼容性过滤，所以 `dshTarget` 要写对）
-2. dsh-go：插件面板里安装同一个包；它的原生界面只认自己那套工具卡（`sdk/plugin-kit`），本插件的工具在网页版界面里看
-3. 装完在会话里让模型调 `ctx_status`，确认这几行：`已加载｜模式=…｜水位线=on`、`水位线：…`、`能力探测：…`
+1. **桌面端**：`cd ~/.dsh/profiles/desktop && pnpm add -w --save-prod github:NickEntry/dsh-context-modes#<commit>`，然后把包名追加进同目录 `package.json` 的 `dsh.profile.bundles`，重启 Desktop，在新会话里调 `ctx_status`。注意 `dsh plugin --profile desktop add …` 那条命令在 workspace 根目录下会失败，原因见附录 A
+2. **网页端**：同上，profile 换成 `web`
+3. **手机端**：DSH Mobile 的「社区插件」按 npm 包名搜（要发 npm 才搜得到）；dsh-go 用 `github:` 装，工具界面走网页版。两边的兼容性过滤读的都是 `engines.dsh`
 
-**手机端只做这一步就够。** 水位线、确定性截断、F2、世界书都在这一条安装路径里，不需要改 profile。
+装完在会话里确认这三行：`已加载｜模式=…｜水位线=on`、`水位线：…`、`能力探测：…`。
 
-**要用提取式检查点（§2.5）才需要多做一步**：在 App 的插件面板里把自带的压缩后端（`@deepseek-ai/dsh-compaction-basic`）关掉，本插件会自动接管空位。没关掉时它只会报告「已被占用，不抢」，不会硬抢——那样连自带的摘要压缩也不会坏。
+**只做这一步就够。** 水位线、确定性截断、F2、世界书都在这一条安装路径里，不需要改 profile。
+
+**要用提取式检查点（§2.5）才需要多做一步**：把自带的压缩后端（`@deepseek-ai/dsh-compaction-basic`）关掉，本插件会自动接管空位。没关掉时它只报告「已被占用，不抢」，不会硬抢——那样连自带的摘要压缩也不会坏。
 
 ---
 

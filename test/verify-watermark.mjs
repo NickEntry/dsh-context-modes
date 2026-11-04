@@ -402,6 +402,30 @@ if (!PKGS) {
   ok('provider/model 如实留空，不冒充一次调用', out.provider === '' && out.model === '')
   ok('检查点比被遮蔽的区间小（宿主会做收缩校验）', out.summary[0].text.length < region.length / 10, `${out.summary[0].text.length} vs ${region.length}`)
   ok('头尾仍是原文切片', out.summary[0].text.includes('HEAD') && out.summary[0].text.endsWith('TAIL'))
+
+  // 兼容区间：用宿主同一份 semver 验，避免自己另写一套判断而走偏
+  const { readFileSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const path = await import('node:path')
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const manifest = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
+  const range = manifest.engines?.dsh ?? ''
+  ok('package.json 声明了 engines.dsh', range.length > 0, JSON.stringify(manifest.engines))
+  let satisfies = null
+  try {
+    const semver = await imp('semver/index.js')
+    satisfies = semver.satisfies ?? semver.default?.satisfies
+  } catch (err) {
+    console.log(`  · 宿主树里没有 semver，跳过区间核对：${err?.message ?? err}`)
+  }
+  if (typeof satisfies === 'function') {
+    const mustPass = ['0.1.5-rc.1', '0.2.0-rc.2', '0.2.1-rc.2', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-alpha.3', '0.2.2-rc.1']
+    const mustFail = ['0.1.4', '0.3.0']
+    const bad = mustPass.filter((v) => !satisfies(v, range))
+    const leak = mustFail.filter((v) => satisfies(v, range))
+    ok(`engines.dsh 放行应放行的版本（${mustPass.length} 个）`, bad.length === 0, bad.join(','))
+    ok('engines.dsh 挡住应挡住的版本', leak.length === 0, leak.join(','))
+  }
 }
 
 console.log('\n══════════════════════════════════════')
