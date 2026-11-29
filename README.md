@@ -51,10 +51,10 @@ ctx_help        # 两档模式的分工与选择判据
 
 | 模式 | 名称 | 决策者 | 决策时机 | 本插件中的落点 |
 |---|---|---|---|---|
-| 1 | 全量保留 | — | — | 只注入安全阀说明；越过水位线时先确定性截断，再委托 `ctx.compaction` 压缩 |
-| 2 | 规则路由 | 确定性规则 | **写入时刻** | `tools/post-execute` 改写 tool result 的 content；越过水位线时对过大工具输出再截一次 |
+| 1 | 全量保留 | — | — | 只注入安全阀说明；越过水位线时委托 `ctx.compaction` 压缩 |
+| 2 | 规则路由 | 确定性规则 | **写入时刻** | `tools/post-execute` 改写 tool result 的 content |
 
-两档共用同一条**水位线**（§2.4）：先做不调模型的确定性截断，压不下去才考虑委托压缩。
+两档共用同一条**水位线**（§2.4）：到线才压缩，不做工具输出截断。
 
 切换：
 
@@ -72,7 +72,7 @@ ctx_mode({ mode: 2, reason: "工具输出占大头" })
 
 **为什么它必须存在**：它是模式 2 的对照组。任何新策略上线，先用模式 1 跑一遍基线，才能量化「省了多少 / 贵了多少 / 成功率变化」。没有基线就没有结论。
 
-**溢出兜底**：模式 1 不做主动管理，但不能没有安全阀——一次超限就是整轮失败。越过水位线时先做一次确定性截断（不调模型），仍越线才委托宿主的 compaction 引擎，并记录告警。
+**溢出兜底**：模式 1 不做主动管理，但不能没有安全阀——一次超限就是整轮失败。越过水位线时委托宿主的 compaction 引擎，并记录告警。
 
 ### 2.2 模式 2：规则路由
 
@@ -167,26 +167,23 @@ ctx_mode({ mode: 2, reason: "工具输出占大头" })
 
 ## 2.4 水位线（两档通用）
 
-每次 `agent/pre-step` 判一次，按用量分三段：
+每次 `agent/pre-step` 判一次，按用量分两档（本插件只做压缩，不做工具输出截断）：
 
 | 档 | 触发线 | 动作 | 压缩时机 | 是否调模型 |
 |---|---|---|---|---|
-| 不动 | < `pruneRatio` | 什么都不做 | — | 否 |
-| 确定性截断 | ≥ `pruneRatio` | 把过大的工具输出换成「头 + 省略标记 + 尾」 | 立即 | **否** |
-| 轮末压缩 | ≥ `softRatio`（默认 0.55） | 本轮自然结束后压缩 | `turn/end` 之后、agent 空闲时 | 看后端 |
-| 停任务并压缩 | ≥ `hardRatio`（默认 0.65） | 本步结束后停止本轮，空闲时压缩 | `agent/status = idle` | 看后端 |
+| 不动 | < `softRatio` | 什么都不做 | — | 否 |
+| 轮末压缩 | ≥ `softRatio`（默认 0.55） | 本轮自然结束后压缩 | `agent/turn-stopping`（轮内） | 是 |
+| 压缩并停任务 | ≥ `hardRatio`（默认 0.65） | 先在本步请求前压缩；压不动才停任务 | `agent/pre-step`（轮内） | 是 |
 
 三条边界：
 
-- **截断先跑。** 截完重新取数；掉回 `softRatio` 以下就不再调模型。确定性截断常常一步就把压力压回去。
-- **硬档停任务**用 `agent.cancel({ kind: 'hook', reason }, { keepInbox: true })`：当前工具/思考已经结束，不会再发下一次模型请求；排队输入保留。
-- **压缩统一走 `ctx.compaction.compactNow(agent, signal)`。** 它要求 agent 空闲，所以放在 `agent/status === 'idle'` 里执行，不在 `session/event` 里同步压缩（那会和轮次收尾抢同一段 surface）。
+- **轮内压缩。** 软档挂在 `agent/turn-stopping`，硬档挂在 `agent/pre-step`，直接用 `ctx.compaction.compactRegion(start, end, agent)` —— 两个时机 turn 都还开着，不需要等 agent 空闲，也就不会被排队消息抢成 `busy`。
+- **区间选择**：从 system 头之后开始，到最后一条 user 消息之前结束；边界落在轮次之间，不会拆散 assistant tool-call / tool/result 对。
+- **硬档先压再停**：压缩成功就继续本步；压缩不可用或失败时才 `agent.cancel({ kind: 'hook' })` 停任务。
 
 `windowTokens` 是 100% 的分母：默认 `1048576`（1M），配 0 则改用宿主上报的窗口。窗口未知时水位线不生效，状态里写明「宿主未报窗口」。
 
-**模式 2 默认不调用摘要压缩**（`watermark.delegateInMode2: false`）：本模式承诺全程 extractive，只做确定性截断与停任务。接管了提取式后端、压缩本身不调模型时才直接参与。
-
-**`minGainRatio` 不是开关。** 截断已经落地了，事后"不认账"没有意义；这个值只决定要不要告警。省得太少说明水位线在这条任务上没意义——该调的是水位线，不是把截断撤掉。
+**模式 2 默认不调用摘要压缩**（`watermark.delegateInMode2: false`）：需要时显式打开。接管了提取式后端、压缩本身不调模型时才直接参与。
 
 ### 2.4.1 tokenizer.json 增量计量
 
@@ -299,7 +296,7 @@ worldbook:
 
 **关键：第 1 步在规则匹配之前。** 先存再决定形态，避免「判断出错导致原文永久丢失」。
 
-上面这条是**写入时刻**的路径，不会改动已有消息。水位线（§2.4）是另一条：它按用量决定要不要对**已经写进去**的过大工具输出再做一次确定性截断，同样一个字都不生成，原文同样还在归档里。两条路径互不覆盖——写入时刻已经截过的结果不会再被截第二次（低于截断预算）。
+上面这条是**写入时刻**的路径，不会改动已有消息。水位线（§2.4）是另一条，只负责压缩，不再对已有工具输出做二次截断。
 
 ---
 
@@ -444,13 +441,7 @@ worldbook_status({ probe: "关键词3" })     # 对一段文本干跑匹配，�
 
 ### 6.1 压缩依赖宿主 compaction
 
-压缩入口 `ctx.compaction.compactNow` 在服务缺失时**不生效**，`ctx_status` 会在「能力探测」段落里直接写出来。此时确定性截断仍然可用（那是我们自己的路径，不需要宿主提供压缩服务）。插件不会假装做了压缩。
-
-### 6.1.1 确定性截断依赖宿主 pruner
-
-确定性截断那一档用的是宿主的 `ctx.toolResultPruner`（`dsh-compaction-tool-result-pruner`）——它本身就是"头 + 省略标记 + 尾"，只是触发时机不同：宿主只在压缩触发后才修剪，本插件把它提前到自己的水位线。缺这个服务时该档跳过，状态里如实标注。
-
-**它的预算归它自己管**（`thresholdChars 8192 / headChars 4096 / tailChars 1024`），不是本插件的配置项。想调这两个数，改的是那一行的配置；本插件的 `F2` 头尾参数只管**写入时刻**那一条路径。两处都改同一批工具输出会让"显示"和"动作"各用一份数，不要同时调。
+压缩入口 `ctx.compaction.compactRegion` / `compactNow` 在服务缺失时**不生效**，`ctx_status` 会在「能力探测」段落里直接写出来。插件不会假装做了压缩，也不会退回到截断工具输出。
 
 ### 6.2 世界书历史内注入的保真度偏差
 
@@ -494,7 +485,7 @@ DSH 没有「把消息插到历史中段」的通道：
 ```sh
 node test/run-tests.mjs           # 纯逻辑 + mock 宿主加载 + 工具面 + 泄露检查
 node test/verify-delegation.mjs   # 带 compaction 能力的 mock 宿主：停任务/compactNow/世界书分组
-node test/verify-watermark.mjs    # 水位线分段、截断先于压缩、meter 降级、锚点重置
+node test/verify-watermark.mjs    # 水位线分段、轮内压缩、meter 降级、锚点重置
 node test/verify-tokenizer.mjs    # tokenizer.json 计数、added_tokens、不支持格式的拒绝
 
 # 可选：拿真的宿主包验「接管压缩后端」这条路（需要一份装了宿主包的目录）
@@ -505,7 +496,7 @@ DSH_PKGS=/path/to/host node test/verify-watermark.mjs
 
 **`verify-delegation.mjs`** 覆盖宿主委托的**参数形状**（最容易写错、也最难在真机前发现的部分）：
 
-- 委托 → `compactIfNeeded(agent, trigger, signal)`，`trigger` 取值合法；未超阈值时不触发；缺 `ctx.compaction` 时不抛错且在状态里如实报告；压缩抛错时不冒泡到宿主
+- 压缩 → `compactRegion(start, end, agent)` / `compactNow(agent, signal)`；未超阈值时不触发；缺 `ctx.compaction` 时不抛错且在状态里如实报告；压缩抛错时不冒泡到宿主
 - 宿主不报窗口时用 `assumedWindow` 兜底
 - 引用式回灌 → `fetch_archive(ref)` 返回**逐字节原文**、`search_archive` 只返回指针不含全文
 - 二次读取同一路径 → 指针（F4）
@@ -515,12 +506,10 @@ DSH_PKGS=/path/to/host node test/verify-watermark.mjs
 **`verify-watermark.mjs`** 覆盖水位线与提取式检查点：
 
 - 档位判定单调、边界含等于、非数不抛；写反的配置被收敛并如实报告
-- 过截断线 → 只截断不调模型；截断后重新取数；压下去了就不委托
-- 越过紧急线 → 委托一次，`trigger` 为 `context-overflow`
-- 模式 2 默认不委托，显式打开后才委托
+- 软线 → 本轮结束压缩；硬线 → 本步请求前压缩，压不动才停任务
+- 模式 2 默认不压缩，显式打开后才压缩
 - meter 抛错只降级一次、不刷日志、不冒泡；状态里写明已改用字符估算
 - 宿主不报窗口时水位线不生效（不猜窗口）
-- 收益低于 `minGainRatio` 只告警
 - **压缩换过 surface 之后锚点被重新注入**（靠 `compaction/*` 事件与 `replaceGeneration` 两条判据）
 - 设了 `DSH_PKGS` 时：拿真宿主类验接管与 `summarize()` 返回形状
 

@@ -1,7 +1,7 @@
 {
   "name": "dsh-context-modes",
-  "version": "0.6.0",
-  "description": "DeepSeek Harness 插件：上下文管理模式 + tokenizer.json 增量计量 + 55%/65% 压缩水位线 + 世界书管理与编辑 + 自定义系统提示词 + 压缩判据。",
+  "version": "0.6.2",
+  "description": "DeepSeek Harness 插件：上下文压缩（55%/65% 水位线，轮内压缩）+ tokenizer.json 增量计量 + 世界书管理 + 自定义系统提示词 + 压缩判据。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

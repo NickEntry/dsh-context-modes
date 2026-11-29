@@ -52,11 +52,6 @@
 
         # ---- 模式 1：溢出安全阀 ----
         mode1:
-          # 旧键：未显式配置 watermark.compactRatio / emergencyRatio 时的回退值
-          hardLimitRatio: 0.9
-          emergencyRatio: 0.98
-          # 有 ctx.compaction 时是否允许压缩
-          delegateCompaction: true
           # watermark.windowTokens=0 且宿主不报窗口时的兜底窗口（0 = 不兜底）
           assumedWindow: 0
 
@@ -109,24 +104,16 @@
 
         # ---- 压缩水位线（两档模式通用）----
         # 每次 pre-step 判定一次：
-        #   到 pruneRatio   → 先做确定性截断（不调模型），截完重新取数
-        #   到 softRatio    → 本轮自然结束后压缩
-        #   到 hardRatio    → 本步结束后停止任务，空闲时压缩
-        # 压缩统一用 ctx.compaction.compactNow（需要 agent 空闲）。
+        #   到 softRatio → 本轮自然结束后压缩
+        #   到 hardRatio → 先在本步请求前压缩；压不动才停任务
+        # 本插件只做压缩，不做工具输出截断。
         watermark:
-          # 确定性截断：只切过大的工具输出中段
-          pruneRatio: 0.5
           # 软水位线：本轮结束压缩
           softRatio: 0.55
-          # 硬水位线：停任务并压缩
+          # 硬水位线：压缩并停任务
           hardRatio: 0.65
           # 100% 对应的窗口；0 = 用宿主上报的窗口
           windowTokens: 1048576
-          # 旧四档键，仅保留给离线判定函数；新流程用 soft/hard
-          compactRatio: null
-          emergencyRatio: null
-          # 一次截断至少要省下的比例，省不到只记告警（不改行为）
-          minGainRatio: 0.02
           # 取数方式：auto（tokenizer 优先，缺了用 meter）/ meter / estimate
           measure: auto
           # 模式 2 是否允许调用摘要压缩（默认不允许：本模式承诺全程 extractive）
@@ -141,7 +128,7 @@
         # host：不接管，用宿主自带的
         # off：什么都不做
         backend:
-          compaction: extractive
+          compaction: host
           # 以下字段原样透传给宿主后端（键名与宿主一致），null 表示用宿主的默认值
           thresholdRatio: null
           headroomTokens: null
