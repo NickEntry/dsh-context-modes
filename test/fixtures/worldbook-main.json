@@ -1,0 +1,18 @@
+{
+  "data": {
+    "id": "main-book",
+    "name": "主书",
+    "description": "只注入主 AGENT 的世界书",
+    "enabled": true,
+    "entries": [
+      {
+        "id": "m1",
+        "name": "主条目",
+        "content": "MAIN-ONLY：主 AGENT 专用的设定。",
+        "keywords": ["主关键词"],
+        "position": "TOP_OF_CHAT",
+        "enabled": true
+      }
+    ]
+  }
+}

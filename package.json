@@ -1,7 +1,7 @@
 {
   "name": "dsh-context-modes",
-  "version": "0.2.2",
-  "description": "DeepSeek Harness 插件：上下文管理模式（全量保留 / 规则路由）+ 可配置水位线与确定性截断 + 世界书（kelivo JSON 格式）。",
+  "version": "0.6.0",
+  "description": "DeepSeek Harness 插件：上下文管理模式 + tokenizer.json 增量计量 + 55%/65% 压缩水位线 + 世界书管理与编辑 + 自定义系统提示词 + 压缩判据。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -13,12 +13,16 @@
     "./lorebook": "./lib/lorebook.js",
     "./modes": "./lib/modes.js",
     "./router": "./lib/router.js",
+    "./tokenizer": "./lib/tokenizer.js",
+    "./client": "./client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "lib",
+    "client.js",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "license": "MIT",
   "keywords": [
@@ -27,23 +31,30 @@
     "deepseek-harness",
     "context-management",
     "context-compaction",
+    "tokenizer",
     "watermark",
     "tool-result-pruning",
     "lorebook",
     "worldbook"
   ],
   "scripts": {
-    "test": "node test/run-tests.mjs && node test/verify-delegation.mjs && node test/verify-watermark.mjs"
+    "test": "node test/run-tests.mjs && node test/verify-delegation.mjs && node test/verify-watermark.mjs && node test/verify-tokenizer.mjs"
   },
   "engines": {
     "node": ">=18",
-    "dsh": "^0.1.5-rc.1 || ^0.2.0-rc.2 || ^0.2.1-rc.2 || ^0.2.2-alpha.3"
+    "dsh": "^0.1.5-rc.1 || ^0.2.0-rc.2 || ^0.2.1-rc.2 || ^0.2.2-alpha.3 || ^0.2.3-alpha.3"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
     }
   },
-  "dshTarget": "0.2.1-rc.2",
-  "dshTargetRange": ">=0.2.0-rc.2 <0.2.2"
+  "dshTarget": "0.2.3-alpha.3",
+  "dshTargetRange": ">=0.2.0-rc.2 <0.3.0"
 }

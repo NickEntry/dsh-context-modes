@@ -15,6 +15,20 @@ import plugin from '../lib/index.js'
 import * as watermark from '../lib/watermark.js'
 import { buildExtractiveCheckpoint, messagesToText, ELISION_MARKER } from '../lib/extractive.js'
 
+/**
+ * 统一测试配置：关掉 tokenizer（不下载、走 meter 路径），窗口固定 100000。
+ * @param {object} h mock 宿主
+ * @param {object} cfg 测试覆盖项
+ */
+const applyPlugin = (h, cfg = {}) =>
+  plugin.apply(h.ctx, {
+    tokenizer: { enabled: false },
+    watermark: { windowTokens: 100000 },
+    ...cfg,
+    tokenizer: { enabled: false, ...(cfg.tokenizer ?? {}) },
+    watermark: { windowTokens: 100000, ...(cfg.watermark ?? {}) },
+  })
+
 let pass = 0
 let fail = 0
 const failures = []
@@ -141,8 +155,12 @@ function makeHost(opts = {}) {
   if (opts.withCompaction !== false) {
     ctx.compaction = {
       async compactIfNeeded(agent, trigger) {
-        calls.compact.push({ trigger })
+        calls.compact.push({ fn: 'compactIfNeeded', trigger })
         return null
+      },
+      compactNow() {
+        calls.compact.push({ fn: 'compactNow' })
+        return Promise.resolve({ shadowedSeqs: [1, 2], shadowedTokenCount: 1000 })
       },
     }
   }
@@ -165,7 +183,7 @@ function makeSession(id, window, chars = 4000) {
     id,
     requestContext: () => ({ contextWindow: window }),
     snapshotEvents: () => [],
-    surface: { replaceGeneration: 0 },
+    surface: { replaceGeneration: 0, contentGeneration: 0, nodes: [] },
     _chars: chars,
   }
 }
@@ -186,7 +204,7 @@ function seed(h, session, text) {
 {
   // 低位：不动
   const h = makeHost({ used: 100 })
-  plugin.apply(h.ctx, { mode: 1, dataDir: '/tmp/dsh-wm-1', worldbook: { paths: [] } })
+  applyPlugin(h, { mode: 1, dataDir: '/tmp/dsh-wm-1', worldbook: { paths: [] } })
   const session = makeSession('w1', 100000)
   seed(h, session, '任务')
   await runPreStep(h, { session, inject: () => true })
@@ -196,7 +214,7 @@ function seed(h, session, text) {
 {
   // 中位：先确定性截断，截完掉到委托线以下 → 不调模型
   const h = makeHost({ used: (n) => (n === 1 ? 75000 : 20000) })
-  plugin.apply(h.ctx, { mode: 1, dataDir: '/tmp/dsh-wm-2', worldbook: { paths: [] } })
+  applyPlugin(h, { mode: 1, dataDir: '/tmp/dsh-wm-2', worldbook: { paths: [] } })
   const session = makeSession('w2', 100000)
   seed(h, session, '任务')
   await runPreStep(h, { session, inject: () => true })
@@ -206,43 +224,60 @@ function seed(h, session, text) {
 }
 
 {
-  // 高位：截断压不下去 → 委托，trigger 合法
+  // 硬水位线：pre-step 停任务，空闲后才压缩
   const h = makeHost({ used: 99000 })
-  plugin.apply(h.ctx, { mode: 1, dataDir: '/tmp/dsh-wm-3', worldbook: { paths: [] } })
+  applyPlugin(h, { mode: 1, dataDir: '/tmp/dsh-wm-3', worldbook: { paths: [] } })
   const session = makeSession('w3', 100000)
   seed(h, session, '任务')
-  await runPreStep(h, { session, inject: () => true })
-  ok('越过紧急线 → 委托一次', h.calls.compact.length === 1, JSON.stringify(h.calls.compact))
-  ok('紧急档的 trigger 是 context-overflow', h.calls.compact[0]?.trigger === 'context-overflow', JSON.stringify(h.calls.compact[0]))
+  const agent = { session, status: 'idle', inject: () => true }
+  await runPreStep(h, agent)
+  ok('越过硬水位线 → 本步不调模型压缩', h.calls.compact.length === 0, JSON.stringify(h.calls.compact))
+  h.emit('agent/status', { agent, status: 'idle' })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  ok(
+    'agent 空闲后压缩一次（compactNow）',
+    h.calls.compact.length === 1 && h.calls.compact[0]?.fn === 'compactNow',
+    JSON.stringify(h.calls.compact),
+  )
 }
 
 {
-  // 模式 2 默认不委托：只做确定性截断
+  // 模式 2 默认不调摘要压缩：只做确定性截断 + 停任务
   const h = makeHost({ used: 96000 })
-  plugin.apply(h.ctx, { mode: 2, dataDir: '/tmp/dsh-wm-4', worldbook: { paths: [] } })
+  applyPlugin(h, { mode: 2, dataDir: '/tmp/dsh-wm-4', worldbook: { paths: [] } })
   const session = makeSession('w4', 100000)
   seed(h, session, '任务')
-  await runPreStep(h, { session, inject: () => true })
-  ok('模式 2 越过紧急线也只截断，不委托摘要', h.calls.prune.length === 1 && h.calls.compact.length === 0, JSON.stringify(h.calls))
+  const agent = { session, status: 'idle', inject: () => true }
+  await runPreStep(h, agent)
+  h.emit('agent/status', { agent, status: 'idle' })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  ok(
+    '模式 2 越过硬水位线也只截断，不调摘要压缩',
+    h.calls.prune.length === 1 && h.calls.compact.length === 0,
+    JSON.stringify(h.calls),
+  )
 }
 
 {
-  // 模式 2 显式打开委托 → 才委托
+  // 模式 2 显式打开 delegateInMode2 → 才调摘要压缩
   const h = makeHost({ used: 96000 })
-  plugin.apply(h.ctx, {
+  applyPlugin(h, {
     mode: 2, dataDir: '/tmp/dsh-wm-5', worldbook: { paths: [] },
     watermark: { delegateInMode2: true },
   })
   const session = makeSession('w5', 100000)
   seed(h, session, '任务')
-  await runPreStep(h, { agent: undefined, session, inject: () => true })
-  ok('显式允许后模式 2 才委托', h.calls.compact.length === 1, JSON.stringify(h.calls.compact))
+  const agent = { session, status: 'idle', inject: () => true }
+  await runPreStep(h, agent)
+  h.emit('agent/status', { agent, status: 'idle' })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  ok('显式允许后模式 2 才调 compactNow', h.calls.compact.length === 1, JSON.stringify(h.calls.compact))
 }
 
 {
   // meter 抛错：降级一次，不抛到宿主，状态里说明
   const h = makeHost({ meterThrows: true, used: 100 })
-  plugin.apply(h.ctx, { mode: 1, dataDir: '/tmp/dsh-wm-6', worldbook: { paths: [] } })
+  applyPlugin(h, { mode: 1, dataDir: '/tmp/dsh-wm-6', worldbook: { paths: [] } })
   const session = makeSession('w6', 1000)
   seed(h, session, '任务'.repeat(200))
   let threw = null
@@ -261,7 +296,10 @@ function seed(h, session, text) {
 {
   // 宿主不报窗口 → 水位线不生效，且如实标注
   const h = makeHost({ used: 999999 })
-  plugin.apply(h.ctx, { mode: 1, dataDir: '/tmp/dsh-wm-7', worldbook: { paths: [] } })
+  applyPlugin(h, {
+    mode: 1, dataDir: '/tmp/dsh-wm-7', worldbook: { paths: [] },
+    watermark: { windowTokens: 0 },
+  })
   const session = { id: 'w7', snapshotEvents: () => [] }
   seed(h, session, '任务')
   await runPreStep(h, { session, inject: () => true })
@@ -273,7 +311,7 @@ function seed(h, session, text) {
 {
   // 收益不达标：只记告警
   const h = makeHost({ used: 75000, charsRemoved: 10 })
-  plugin.apply(h.ctx, { mode: 1, dataDir: '/tmp/dsh-wm-8', worldbook: { paths: [] } })
+  applyPlugin(h, { mode: 1, dataDir: '/tmp/dsh-wm-8', worldbook: { paths: [] } })
   const session = makeSession('w8', 100000)
   seed(h, session, '任务')
   await runPreStep(h, { session, inject: () => true })
@@ -286,7 +324,7 @@ section('D. 压缩换过 surface 之后，锚点要重新注入')
 
 {
   const h = makeHost({ used: 100 })
-  plugin.apply(h.ctx, { mode: 2, dataDir: '/tmp/dsh-wm-9', worldbook: { paths: [] } })
+  applyPlugin(h, { mode: 2, dataDir: '/tmp/dsh-wm-9', worldbook: { paths: [] } })
   const session = makeSession('w9', 100000)
   const agent = { session, inject: (m) => { h.injected.push(m); return true } }
   h.emit('session/event', session, {
@@ -315,7 +353,7 @@ section('D. 压缩换过 surface 之后，锚点要重新注入')
 {
   // 宿主给 replaceGeneration 时，靠代数换代也能识别
   const h = makeHost({ used: 100 })
-  plugin.apply(h.ctx, { mode: 2, dataDir: '/tmp/dsh-wm-10', worldbook: { paths: [] } })
+  applyPlugin(h, { mode: 2, dataDir: '/tmp/dsh-wm-10', worldbook: { paths: [] } })
   const session = makeSession('w10', 100000)
   const agent = { session, inject: () => true }
   h.emit('session/event', session, {
@@ -337,14 +375,19 @@ section('E. 状态输出（朋友在手机上能看到什么）')
 
 {
   const h = makeHost({ used: 100 })
-  plugin.apply(h.ctx, {
+  applyPlugin(h, {
     mode: 1, dataDir: '/tmp/dsh-wm-11', worldbook: { paths: [] },
-    watermark: { pruneRatio: 0.65, compactRatio: 0.9 },
+    watermark: { pruneRatio: 0.5, softRatio: 0.65, hardRatio: 0.9 },
   })
   const session = makeSession('w11', 100000)
   const status = await callTool(h, 'ctx_status', {}, { agent: { session } })
-  ok('状态里打印水位线档位', status.includes('65.0%') && status.includes('90.0%'), status.split('\n').find((l) => l.startsWith('水位线')))
-  ok('状态里写明模式 2 是否允许委托', status.includes('模式 2 委托压缩'), '')
+  ok(
+    '状态里打印水位线档位',
+    status.includes('65.0%') && status.includes('90.0%'),
+    status.split('\n').filter((l) => l.includes('%')).join(' | '),
+  )
+  ok('状态里写明 tokenizer 状态', status.includes('tokenizer：'), '')
+  ok('状态里写明模式 2 是否参与', status.includes('模式 2 参与水位线'), '')
   ok('状态里报告压缩后端', status.includes('压缩后端'), '')
 }
 

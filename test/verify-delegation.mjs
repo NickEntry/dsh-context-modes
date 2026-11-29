@@ -1,8 +1,8 @@
 /**
- * verify-delegation.mjs — 用「具备 compaction 能力」的 mock 宿主验证委托路径。
+ * verify-delegation.mjs — 用「具备 compaction 能力」的 mock 宿主验证压缩路径。
  *
  * 离线验证的重点不是 DSH 真的会压缩，而是：
- *   - 我们调用的方法名与参数形状正确（compactIfNeeded(agent, trigger, signal)）
+ *   - 硬水位线在 pre-step 里停任务，agent 空闲后才调 compactNow(agent, signal)
  *   - 未超阈值时不触发；缺能力时不静默、如实报告
  *   - 引用式回灌是逐字节确定性的
  *
@@ -10,6 +10,9 @@
  */
 
 import plugin from '../lib/index.js'
+import { COMPACTION_MARK } from '../lib/compaction-prompt.js'
+import os from 'node:os'
+import path from 'node:path'
 
 let pass = 0
 let fail = 0
@@ -53,10 +56,14 @@ function makeHost(opts = {}) {
   }
   if (opts.withCompaction !== false) {
     ctx.compaction = {
-      async compactIfNeeded(agent, trigger, signal) {
+      async compactIfNeeded(agent, trigger) {
         calls.push({ fn: 'compactIfNeeded', trigger })
-        if (opts.compactIfNeededThrows) throw new Error('boom')
         return null
+      },
+      compactNow(agent, signal) {
+        calls.push({ fn: 'compactNow' })
+        if (opts.compactNowThrows) throw new Error('boom')
+        return Promise.resolve(null)
       },
     }
   }
@@ -101,32 +108,43 @@ section('A. 模式 1 安全阀委托形状')
 
 {
   const h = makeHost()
-  plugin.apply(h.ctx, {
+  plugin.apply(h.ctx, { tokenizer: { enabled: false },
     mode: 1,
     dataDir: '/tmp/dsh-ctxmodes-deleg-1',
     worldbook: { paths: [] },
-    mode1: { hardLimitRatio: 0.000001, emergencyRatio: 0.0000001, delegateCompaction: true, assumedWindow: 100 },
+    watermark: { windowTokens: 100 },
   })
-  const session = { id: 's1', snapshotEvents: () => [], requestContext: () => ({ contextWindow: 100 }) }
+  const session = {
+    id: 's1',
+    snapshotEvents: () => [],
+    surface: { nodes: [], replaceGeneration: 0, contentGeneration: 0 },
+    requestContext: () => ({ contextWindow: 100 }),
+  }
   seedSession(h.emit, session)
-  const agent = { session, inject: (m) => { h.injected.push(m); return true } }
+  let cancelled = null
+  const agent = {
+    session,
+    status: 'idle',
+    inject: (m) => { h.injected.push(m); return true },
+    cancel: (cause, options) => { cancelled = { cause, options } },
+  }
   for (const fn of h.listeners.get('agent/pre-step') ?? []) {
     await fn({ agent, messages: [], turn: 2, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
   }
-  const call = h.calls.find((c) => c.fn === 'compactIfNeeded')
-  ok('安全阀调用了 compactIfNeeded', Boolean(call), JSON.stringify(h.calls))
-  ok(
-    'compactIfNeeded 的 trigger 是 pressure 或 context-overflow',
-    call && ['pressure', 'context-overflow'].includes(call.trigger),
-    call?.trigger,
-  )
+  ok('越过硬水位线时不立即压缩（先在 pre-step 里停任务）', h.calls.length === 0, JSON.stringify(h.calls))
+  ok('停任务用的是 hook cause，并保留排队输入', cancelled?.cause?.kind === 'hook' && cancelled?.options?.keepInbox === true, JSON.stringify(cancelled))
+
+  h.emit('agent/status', { agent, status: 'idle' })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const call = h.calls.find((c) => c.fn === 'compactNow')
+  ok('agent 空闲后调用 compactNow', Boolean(call), JSON.stringify(h.calls))
 }
 
 {
   const h = makeHost()
-  plugin.apply(h.ctx, {
+  plugin.apply(h.ctx, { tokenizer: { enabled: false },
     mode: 1, dataDir: '/tmp/dsh-ctxmodes-deleg-2', worldbook: { paths: [] },
-    mode1: { hardLimitRatio: 0.99, emergencyRatio: 0.999, delegateCompaction: true },
+    watermark: { windowTokens: 1000000 },
   })
   const session = { id: 's2', snapshotEvents: () => [], requestContext: () => ({ contextWindow: 1000000 }) }
   seedSession(h.emit, session)
@@ -134,14 +152,14 @@ section('A. 模式 1 安全阀委托形状')
   for (const fn of h.listeners.get('agent/pre-step') ?? []) {
     await fn({ agent, messages: [], turn: 2, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
   }
-  ok('用量远低于阈值时不触发安全阀', h.calls.length === 0, JSON.stringify(h.calls))
+  ok('用量远低于阈值时不触发压缩', h.calls.length === 0, JSON.stringify(h.calls))
 }
 
 {
   const h = makeHost({ withCompaction: false })
-  plugin.apply(h.ctx, {
+  plugin.apply(h.ctx, { tokenizer: { enabled: false },
     mode: 1, dataDir: '/tmp/dsh-ctxmodes-deleg-3', worldbook: { paths: [] },
-    mode1: { hardLimitRatio: 0.000001, delegateCompaction: true, assumedWindow: 10 },
+    watermark: { windowTokens: 10 },
   })
   const session = { id: 's3', snapshotEvents: () => [] }
   seedSession(h.emit, session)
@@ -164,41 +182,54 @@ section('A. 模式 1 安全阀委托形状')
 }
 
 {
-  // compactIfNeeded 抛错 → 记告警，不抛给宿主
-  const h = makeHost({ compactIfNeededThrows: true })
-  plugin.apply(h.ctx, {
+  // compactNow 抛错 → 记告警，不抛给宿主
+  const h = makeHost({ compactNowThrows: true })
+  plugin.apply(h.ctx, { tokenizer: { enabled: false },
     mode: 1, dataDir: '/tmp/dsh-ctxmodes-deleg-3b', worldbook: { paths: [] },
-    mode1: { hardLimitRatio: 0.000001, delegateCompaction: true, assumedWindow: 10 },
+    watermark: { windowTokens: 10 },
   })
-  const session = { id: 's3b', snapshotEvents: () => [] }
+  const session = {
+    id: 's3b',
+    snapshotEvents: () => [],
+    surface: { nodes: [], replaceGeneration: 0, contentGeneration: 0 },
+  }
   seedSession(h.emit, session)
-  const agent = { session, inject: () => true }
+  const agent = { session, status: 'idle', inject: () => true }
   let threw = null
   try {
     for (const fn of h.listeners.get('agent/pre-step') ?? []) {
       await fn({ agent, messages: [], turn: 2, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
     }
+    h.emit('agent/status', { agent, status: 'idle' })
+    await new Promise((resolve) => setTimeout(resolve, 20))
   } catch (err) {
     threw = err
   }
-  ok('compactIfNeeded 抛错时不冒泡到宿主', threw === null, threw?.message)
+  ok('compactNow 抛错时不冒泡到宿主', threw === null, threw?.message)
   const status = await callTool(h.tools, 'ctx_status', {}, { agent })
-  ok('压缩失败被记为告警并在状态里可见', status.includes('压缩委托失败'), status.split('\n').filter((l) => l.includes('!')).join(' | '))
+  ok('压缩失败被记为告警并在状态里可见', status.includes('压缩失败'), status.split('\n').filter((l) => l.includes('!')).join(' | '))
 }
 
 {
   // 无 requestContext 时用 assumedWindow 兜底
   const h = makeHost()
-  plugin.apply(h.ctx, {
+  plugin.apply(h.ctx, { tokenizer: { enabled: false },
     mode: 1, dataDir: '/tmp/dsh-ctxmodes-deleg-3c', worldbook: { paths: [] },
+    watermark: { windowTokens: 0 },
     mode1: { hardLimitRatio: 0.5, emergencyRatio: 0.9, delegateCompaction: true, assumedWindow: 50 },
   })
-  const session = { id: 's3c', snapshotEvents: () => [] }
+  const session = {
+    id: 's3c',
+    snapshotEvents: () => [],
+    surface: { nodes: [], replaceGeneration: 0, contentGeneration: 0 },
+  }
   seedSession(h.emit, session)
-  const agent = { session, inject: () => true }
+  const agent = { session, status: 'idle', inject: () => true }
   for (const fn of h.listeners.get('agent/pre-step') ?? []) {
     await fn({ agent, messages: [], turn: 2, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
   }
+  h.emit('agent/status', { agent, status: 'idle' })
+  await new Promise((resolve) => setTimeout(resolve, 20))
   ok('宿主不报窗口时用 assumedWindow 兜底', h.calls.length === 1, JSON.stringify(h.calls))
 }
 
@@ -207,7 +238,7 @@ section('B. 引用式回灌（确定性）')
 
 {
   const h = makeHost()
-  plugin.apply(h.ctx, {
+  plugin.apply(h.ctx, { tokenizer: { enabled: false },
     mode: 2, dataDir: '/tmp/dsh-ctxmodes-deleg-11', worldbook: { paths: [] },
     mode2: { smallThreshold: 100, largeThreshold: 500, hugeThreshold: 5000, truncateHead: 50, truncateTail: 50, charsPerToken: 3.5 },
   })
@@ -248,7 +279,7 @@ section('B. 引用式回灌（确定性）')
 {
   // 二次读取同一路径 → F4 指针（重复读取浪费的消除）
   const h = makeHost()
-  plugin.apply(h.ctx, {
+  plugin.apply(h.ctx, { tokenizer: { enabled: false },
     mode: 2, dataDir: '/tmp/dsh-ctxmodes-deleg-12', worldbook: { paths: [] },
     // smallThreshold 必须高于样本长度，否则首次读取就会被路由（那测的就不是「重复」了）
     mode2: { smallThreshold: 2000, largeThreshold: 100000, hugeThreshold: 200000, charsPerToken: 3.5 },
@@ -279,7 +310,7 @@ section('C. 健康度与红灯动作')
 
 {
   const h = makeHost()
-  plugin.apply(h.ctx, {
+  plugin.apply(h.ctx, { tokenizer: { enabled: false },
     mode: 2, dataDir: '/tmp/dsh-ctxmodes-deleg-13', worldbook: { paths: [] },
   })
   const session = { id: 's13', snapshotEvents: () => [] }
@@ -309,7 +340,7 @@ section('D. 世界书注入通道')
 
 {
   const h = makeHost()
-  plugin.apply(h.ctx, {
+  plugin.apply(h.ctx, { tokenizer: { enabled: false },
     mode: 1,
     dataDir: '/tmp/dsh-ctxmodes-deleg-14',
     worldbook: { paths: ['./test/fixtures/worldbook-example.json'], inject: true, defaultScanDepth: 4 },
@@ -346,7 +377,7 @@ section('D. 世界书注入通道')
 {
   // BEFORE_SYSTEM_PROMPT / AFTER_SYSTEM_PROMPT 走提示词层：用 section.text() 取值验证
   const h = makeHost()
-  plugin.apply(h.ctx, {
+  plugin.apply(h.ctx, { tokenizer: { enabled: false },
     mode: 1,
     dataDir: '/tmp/dsh-ctxmodes-deleg-15',
     worldbook: { paths: ['./test/fixtures/worldbook-example.json'], inject: true, defaultScanDepth: 4 },
@@ -363,11 +394,325 @@ section('D. 世界书注入通道')
   }
   const secBefore = h.sections.find((s) => s.name === 'dsh-context-modes/worldbook-before')
   const secAfter = h.sections.find((s) => s.name === 'dsh-context-modes/worldbook-after')
-  const textBefore = typeof secBefore?.text === 'function' ? secBefore.text() : ''
-  const textAfter = typeof secAfter?.text === 'function' ? secAfter.text() : ''
+  const textBefore = typeof secBefore?.text === 'function' ? secBefore.text({ session }) : ''
+  const textAfter = typeof secAfter?.text === 'function' ? secAfter.text({ session }) : ''
   ok('BEFORE_SYSTEM_PROMPT 条目进入提示词层', textBefore.includes('条目2'), textBefore.slice(0, 120))
   ok('AFTER_SYSTEM_PROMPT 常驻条目进入提示词层', textAfter.includes('这里是条目名称示例'), textAfter.slice(0, 120))
   ok('提示词层顺序为 before=-50 / after=150', secBefore?.order === -50 && secAfter?.order === 150, `${secBefore?.order}/${secAfter?.order}`)
+}
+
+// ═══════════════════════════════════════════════
+section('E. 主 AGENT / 子 AGENT 用不同的世界书')
+
+{
+  const h = makeHost()
+  plugin.apply(h.ctx, { tokenizer: { enabled: false },
+    mode: 1,
+    dataDir: '/tmp/dsh-ctxmodes-deleg-16',
+    tokenizer: { enabled: false },
+    watermark: { windowTokens: 100000 },
+    worldbook: {
+      paths: ['./test/fixtures/worldbook-main.json'],
+      subagent: { inherit: false, paths: ['./test/fixtures/worldbook-sub.json'] },
+      inject: true,
+    },
+  })
+
+  const run = async (session, text) => {
+    h.emit('session/event', session, {
+      type: 'user/message', seq: 0, time: 1,
+      data: { role: 'user', content: text, source: { kind: 'user' } },
+    })
+    const agent = { session, status: 'idle', inject: (m) => { h.injected.push(m); return true } }
+    for (const fn of h.listeners.get('agent/pre-step') ?? []) {
+      await fn({ agent, messages: [], turn: 1, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    }
+  }
+
+  const mainSession = {
+    id: 's-main',
+    snapshotEvents: () => [],
+    header: { id: 's-main' },
+    surface: { nodes: [], replaceGeneration: 0, contentGeneration: 0 },
+  }
+  await run(mainSession, '主关键词')
+  const mainInjected = h.injected.map((m) => String(m.content)).join('\n')
+  ok('主 AGENT 注入主书条目', mainInjected.includes('MAIN-ONLY'), mainInjected.slice(0, 120))
+  ok('主 AGENT 不注入子书条目', !mainInjected.includes('SUB-ONLY'))
+
+  h.injected.length = 0
+  const subSession = {
+    id: 's-sub',
+    snapshotEvents: () => [],
+    header: { id: 's-sub', origin: 'subagent', parentSession: 's-main' },
+    surface: { nodes: [], replaceGeneration: 0, contentGeneration: 0 },
+  }
+  await run(subSession, '子关键词')
+  const subInjected = h.injected.map((m) => String(m.content)).join('\n')
+  ok('子 AGENT 注入子书条目', subInjected.includes('SUB-ONLY'), subInjected.slice(-200))
+  ok('inherit=false 时子 AGENT 不继承主书', !subInjected.includes('MAIN-ONLY'))
+}
+
+// ═══════════════════════════════════════════════
+section('F. 世界书导入与默认目录')
+
+{
+  const h = makeHost()
+  const handlers = new Map()
+  h.ctx.inject = (deps, cb) => {
+    cb({
+      connection: {
+        rpc: {
+          handle(channel, handler) {
+            handlers.set(channel, handler)
+            return () => handlers.delete(channel)
+          },
+        },
+      },
+      effect(fn) {
+        return fn()
+      },
+    })
+  }
+  const dataDir = path.join(os.tmpdir(), `dsh-ctxmodes-import-${process.pid}-${Date.now()}`)
+  plugin.apply(h.ctx, {
+    tokenizer: { enabled: false },
+    watermark: { windowTokens: 100000 },
+    mode: 1,
+    dataDir,
+    worldbook: { paths: [] },
+  })
+
+  const handle = handlers.get('/context-modes')
+  ok('注册了 /context-modes RPC', typeof handle === 'function')
+  const owner = { principal: { kind: 'owner' } }
+  const book = JSON.stringify({
+    data: {
+      name: '导入书',
+      entries: [{ id: 'i1', name: '导入条目', content: 'IMPORTED', keywords: ['导入词'], position: 'TOP_OF_CHAT' }],
+    },
+  })
+  const imported = await handle('import', { name: '测试书.json', content: book }, undefined, owner)
+  ok('导入成功', imported.ok === true, JSON.stringify(imported))
+  ok(
+    '写入默认受管目录 worldbook/',
+    String(imported.value?.imported ?? '').includes(`${path.sep}worldbook${path.sep}`),
+    imported.value?.imported,
+  )
+  const view = await handle('state', {}, undefined, owner)
+  ok('导入后 state 含该条目', view.value.entries.some((e) => e.label === '导入条目'), JSON.stringify(view.value?.entries?.map((e) => e.label)))
+  ok('受管目录路径回传给 UI', String(view.value?.dir ?? '').endsWith(path.join('worldbook')), view.value?.dir)
+
+  const bookPath = imported.value.imported
+  const created = await handle('createEntry', {
+    path: bookPath,
+    entry: { name: '新条目', content: 'NEW', keywords: '新词, 第二个', position: 'AT_DEPTH' },
+  }, undefined, owner)
+  ok('新建条目', created.ok === true, JSON.stringify(created).slice(0, 300))
+  const newEntry = created.value?.entries?.find((e) => e.label === '新条目')
+  ok(
+    '新条目字段落库（关键词数组 + 位置）',
+    newEntry?.keywords?.length === 2 && newEntry?.position === 'AT_DEPTH',
+    JSON.stringify(newEntry),
+  )
+
+  const updated = await handle('updateEntry', {
+    path: bookPath,
+    id: newEntry.id,
+    entry: { name: '改过的条目', content: 'UPDATED', keywords: ['x'], position: 'TOP_OF_CHAT' },
+  }, undefined, owner)
+  ok('编辑条目', updated.ok === true && updated.value.entries.some((e) => e.label === '改过的条目'), JSON.stringify(updated).slice(0, 300))
+
+  const editedEntry = updated.value.entries.find((e) => e.label === '改过的条目')
+  const deletedEntry = await handle('deleteEntry', { path: bookPath, id: editedEntry.id }, undefined, owner)
+  ok('删除条目', deletedEntry.ok === true && !deletedEntry.value.entries.some((e) => e.label === '改过的条目'))
+
+  const scoped = await handle('setBookScope', { path: bookPath, main: false, subagent: true }, undefined, owner)
+  ok(
+    '设置 AGENT / SUBAGENT 归属',
+    scoped.ok === true && scoped.value.books[0]?.scope?.main === false && scoped.value.books[0]?.scope?.subagent === true,
+    JSON.stringify(scoped.value?.books),
+  )
+
+  const removed = await handle('deleteBook', { path: bookPath }, undefined, owner)
+  ok('删除整本书', removed.ok === true && removed.value.books.length === 0, JSON.stringify(removed).slice(0, 200))
+
+  const denied = await handle('import', { content: book }, undefined, { principal: { kind: 'member' } })
+  ok('非 owner 拒绝写', denied.ok === false, JSON.stringify(denied))
+}
+
+// ═══════════════════════════════════════════════
+section('G. 自定义系统提示词')
+
+{
+  const h = makeHost()
+  const handlers = new Map()
+  h.ctx.inject = (deps, cb) => {
+    cb({
+      connection: {
+        rpc: {
+          handle(channel, handler) {
+            handlers.set(channel, handler)
+            return () => handlers.delete(channel)
+          },
+        },
+      },
+      effect(fn) {
+        return fn()
+      },
+    })
+  }
+  const dataDir = path.join(os.tmpdir(), `dsh-ctxmodes-prompt-${process.pid}-${Date.now()}`)
+  plugin.apply(h.ctx, {
+    tokenizer: { enabled: false },
+    watermark: { windowTokens: 100000 },
+    mode: 1,
+    dataDir,
+    worldbook: { paths: [] },
+  })
+
+  const section = h.sections.find((s) => s.name === 'dsh-context-modes/custom-prompt')
+  ok('注册了自定义提示词片段', Boolean(section))
+  ok('排序在最前面（-10000）', section?.order === -10000, String(section?.order))
+  ok('默认空内容不注入', typeof section?.text === 'function' && section.text() === '')
+
+  const handle = handlers.get('/context-modes')
+  const owner = { principal: { kind: 'owner' } }
+  const initial = await handle('getCustomPrompt', {}, undefined, owner)
+  ok('默认状态是未生效', initial.ok === true && initial.value.active === false, JSON.stringify(initial))
+
+  const saved = await handle('setCustomPrompt', { text: '你是测试助手。' }, undefined, owner)
+  ok('保存非空内容', saved.ok === true && saved.value.active === true, JSON.stringify(saved))
+  ok('保存后片段文本生效', section.text() === '你是测试助手。', section.text())
+
+  const cleared = await handle('setCustomPrompt', { text: '   ' }, undefined, owner)
+  ok('保存空白等于停止注入', cleared.ok === true && cleared.value.active === false, JSON.stringify(cleared))
+  ok('清空后片段文本为空', section.text() === '', JSON.stringify(section.text()))
+
+  // 持久化：重新 apply 能读回上一次保存的内容
+  const h2 = makeHost()
+  plugin.apply(h2.ctx, {
+    tokenizer: { enabled: false },
+    watermark: { windowTokens: 100000 },
+    mode: 1,
+    dataDir,
+    worldbook: { paths: [] },
+  })
+  const section2 = h2.sections.find((s) => s.name === 'dsh-context-modes/custom-prompt')
+  ok('清空后重启仍是空', section2.text() === '')
+
+  // 直接写文件后重新加载
+  const { writeFileSync } = await import('node:fs')
+  writeFileSync(path.join(dataDir, 'prompt-custom.txt'), '持久化内容', 'utf8')
+  const h4 = makeHost()
+  plugin.apply(h4.ctx, {
+    tokenizer: { enabled: false },
+    watermark: { windowTokens: 100000 },
+    mode: 1,
+    dataDir,
+    worldbook: { paths: [] },
+    customPrompt: { file: path.join(dataDir, 'prompt-custom.txt') },
+  })
+  const section4 = h4.sections.find((s) => s.name === 'dsh-context-modes/custom-prompt')
+  ok('自定义文件路径可读回', section4.text() === '持久化内容', JSON.stringify(section4.text()))
+
+  // 宿主把 HARNESS_IDENTITY 调得更靠前时，自定义段跟着往前挪
+  const h5 = makeHost()
+  h5.ctx.systemPrompt.getSectionOrder = (name) => (name === 'HARNESS_IDENTITY' ? -20000 : 0)
+  plugin.apply(h5.ctx, {
+    tokenizer: { enabled: false },
+    watermark: { windowTokens: 100000 },
+    mode: 1,
+    dataDir,
+    worldbook: { paths: [] },
+  })
+  const section5 = h5.sections.find((s) => s.name === 'dsh-context-modes/custom-prompt')
+  ok('比宿主身份段再靠前一位', section5?.order === -20001, String(section5?.order))
+}
+
+// ═══════════════════════════════════════════════
+section('H. 压缩判据注入（purpose=compaction）')
+
+{
+  const h = makeHost()
+  const handlers = new Map()
+  h.ctx.inject = (deps, cb) => {
+    cb({
+      connection: {
+        rpc: {
+          handle(channel, handler) {
+            handlers.set(channel, handler)
+            return () => handlers.delete(channel)
+          },
+        },
+      },
+      effect(fn) {
+        return fn()
+      },
+    })
+  }
+  const dataDir = path.join(os.tmpdir(), `dsh-ctxmodes-comp-${process.pid}-${Date.now()}`)
+  plugin.apply(h.ctx, {
+    tokenizer: { enabled: false },
+    watermark: { windowTokens: 100000 },
+    mode: 1,
+    dataDir,
+    worldbook: { paths: [] },
+  })
+
+  const listener = (h.listeners.get('llm/stream') ?? [])[0]
+  ok('注册了 llm/stream 监听', typeof listener === 'function')
+
+  const instruction = 'DSH FIXED INSTRUCTION'
+  const makeOptions = (purpose = 'compaction') => ({
+    purpose,
+    messages: [{ role: 'user', content: [{ type: 'text', text: instruction }] }],
+  })
+
+  let options = makeOptions()
+  listener(options, () => 'stream')
+  const injected = options.messages[options.messages.length - 1].content[0].text
+  ok('压缩请求注入了判据', injected.includes(COMPACTION_MARK) && injected.includes('压缩判据'), injected.slice(-80))
+  ok('append 模式保留宿主固定指令', injected.startsWith(instruction), injected.slice(0, 40))
+
+  // 重试/重放：同一条消息不会重复追加
+  listener(options, () => 'stream')
+  const markers = options.messages[options.messages.length - 1].content[0].text.split(COMPACTION_MARK).length - 1
+  ok('重复调用不重复注入', markers === 1, String(markers))
+
+  const normal = makeOptions('chat')
+  listener(normal, () => 'stream')
+  ok('非压缩请求不受影响', normal.messages[0].content[0].text === instruction)
+
+  const handle = handlers.get('/context-modes')
+  const owner = { principal: { kind: 'owner' } }
+  const replaced = await handle('setCompactionPrompt', { text: '只留下一步。', mode: 'replace' }, undefined, owner)
+  ok('保存 replace 模式', replaced.ok === true && replaced.value.mode === 'replace', JSON.stringify(replaced))
+
+  options = makeOptions()
+  listener(options, () => 'stream')
+  const replacedText = options.messages[options.messages.length - 1].content[0].text
+  ok('replace 模式替换宿主指令', !replacedText.includes(instruction) && replacedText.includes('只留下一步。'), replacedText.slice(0, 80))
+  ok('replace 模式仍要求只输出正文', replacedText.includes('只输出检查点正文'), replacedText.slice(-60))
+
+  await handle('setCompactionPrompt', { text: '   ', mode: 'append' }, undefined, owner)
+  options = makeOptions()
+  listener(options, () => 'stream')
+  ok('空白判据不注入', options.messages[0].content[0].text === instruction)
+
+  // 持久化：另一个 apply 读到 replace 模式
+  const h2 = makeHost()
+  plugin.apply(h2.ctx, {
+    tokenizer: { enabled: false },
+    watermark: { windowTokens: 100000 },
+    mode: 1,
+    dataDir,
+    worldbook: { paths: [] },
+  })
+  const listener2 = (h2.listeners.get('llm/stream') ?? [])[0]
+  const options2 = makeOptions()
+  listener2(options2, () => 'stream')
+  ok('清空后重启仍不注入', options2.messages[0].content[0].text === instruction)
 }
 
 // ═══════════════════════════════════════════════

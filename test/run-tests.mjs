@@ -345,6 +345,7 @@ try {
     mode: 2,
     worldbook: { paths: [WB_PATH] },
     dataDir: '/tmp/dsh-ctxmodes-test',
+    tokenizer: { enabled: false },
   })
 } catch (err) {
   applyThrew = err
@@ -365,7 +366,15 @@ ok(
   sectionNames.includes('dsh-context-modes/worldbook-before') &&
     sectionNames.includes('dsh-context-modes/worldbook-after'),
 )
-ok('只注册了 4 个提示词片段（无多余档位）', sectionNames.length === 4, JSON.stringify(sectionNames))
+ok(
+  '注册了 5 个提示词片段（模式 2 + 世界书 2 + 自定义 1）',
+  sectionNames.length === 5 &&
+    sectionNames.includes('dsh-context-modes/custom-prompt'),
+  JSON.stringify(sectionNames),
+)
+
+const customSection = mockCtx._sections.find((s) => s.name === 'dsh-context-modes/custom-prompt')
+ok('自定义提示词排在最前面（order=-10000）', customSection?.order === -10000, String(customSection?.order))
 
 const mode2Section = mockCtx._sections.find((s) => s.name === 'dsh-context-modes/mode2')
 ok('提示词片段是函数式 text（可运行时切换）', typeof mode2Section.text === 'function')
@@ -407,6 +416,24 @@ for (const t of mockCtx._tools) {
   if (!t.parameters || t.parameters.type !== 'object') badTool = t.name
 }
 ok('全部工具都声明了 output.schema/render/execute 与 object 参数根', badTool === null, badTool)
+
+// provider 会按 JSON Schema 校验工具参数：required 必须写在根上且是数组，
+// 属性定义里出现 required: true 会让整轮请求 INVALID_REQUEST。
+let schemaBad = null
+for (const t of mockCtx._tools) {
+  const p = t.parameters ?? {}
+  if (p.required !== undefined && !Array.isArray(p.required)) schemaBad = `${t.name}.required`
+  for (const [key, spec] of Object.entries(p.properties ?? {})) {
+    if (spec && Object.hasOwn(spec, 'required')) schemaBad = `${t.name}.properties.${key}.required`
+  }
+}
+ok('工具参数里没有非数组 required / 属性级 required', schemaBad === null, schemaBad)
+const fetchTool = mockCtx._tools.find((t) => t.name === 'fetch_archive')
+ok(
+  'fetch_archive 把 ref 声明在根 required 数组里',
+  JSON.stringify(fetchTool?.parameters?.required) === '["ref"]',
+  JSON.stringify(fetchTool?.parameters),
+)
 
 async function callTool(name, args, exec = {}) {
   const t = mockCtx._tools.find((x) => x.name === name)
@@ -554,7 +581,10 @@ section('5. 交付物完整性')
 const requiredFiles = [
   'package.json',
   'cordis.patch.yml',
+  'client.js',
   'lib/index.js',
+  'lib/tokenizer.js',
+  'lib/compaction-prompt.js',
   'lib/lorebook.js',
   'lib/router.js',
   'lib/modes.js',
@@ -568,8 +598,17 @@ for (const f of requiredFiles) {
 
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
 ok('package.json 声明 dsh.bundle.patch', pkg?.dsh?.bundle?.patch === './cordis.patch.yml')
+ok('package.json 声明 dsh.client（web）', pkg?.dsh?.client?.platform === 'web')
+ok('package.json 导出 ./client', pkg?.exports?.['./client'] === './client.js')
 ok('package.json type=module', pkg.type === 'module')
 ok('package.json main 指向 lib/index.js', pkg.main === 'lib/index.js')
+
+const clientText = fs.readFileSync(path.join(ROOT, 'client.js'), 'utf8')
+ok(
+  'client.js 是模块加载器注册格式',
+  clientText.includes('__ModuleLoader__.load') && clientText.includes("id: 'dsh-context-modes'"),
+)
+ok('client.js 只从模块表取 react', clientText.includes("require('react')") && !clientText.includes("from 'react'"))
 
 const patch = fs.readFileSync(path.join(ROOT, 'cordis.patch.yml'), 'utf8')
 ok('cordis.patch.yml 引用 dsh-context-modes', patch.includes('dsh-context-modes'))
@@ -623,6 +662,9 @@ const scanTargets = [
   'lib/router.js',
   'lib/watermark.js',
   'lib/extractive.js',
+  'lib/tokenizer.js',
+  'lib/compaction-prompt.js',
+  'client.js',
   'test/run-tests.mjs',
   'test/verify-delegation.mjs',
   'test/verify-watermark.mjs',

@@ -2,6 +2,9 @@
 #
 # 插入一行插件。配置项全部可在 profile 的 cordis.patch.yml 里按 id 覆盖
 # （覆盖时须整块重写 config，patch 不做深合并）。
+#
+# 可选服务（compaction / tokenMeter / toolResultPruner）只用 ctx.get 读取，
+# 不要写进 inject：写进去后任何一项缺失都会让插件停在 pending。
 
 - insert:
     - id: context-modes
@@ -9,7 +12,7 @@
       inject: [systemPrompt, tools]
       config:
         # 模式：1 全量保留 | 2 规则路由
-        # 也可用 ctx_mode 工具在运行时切换（切换只影响本会话，不写盘）。
+        # 也可用 ctx_mode 工具在运行时切换（切换只影响本进程，不写盘）。
         mode: 1
 
         # 运行时切换是否允许（false 时 ctx_mode 只读）
@@ -23,6 +26,9 @@
           enabled: true
           # 世界书文件路径。数组可挂多本，后者按条目覆盖前者（条目级去重按 name+position）
           paths: []
+          # 受管目录。留空 = $dataDir/worldbook；目录里的 *.json 全部自动加载，
+          # 面板的「导入」也写到这里（只有这里面的文件能在面板里删除）。
+          dir: ''
           # 是否把条目注入 system prompt / 历史（关闭时只做只读探针，不注入）
           inject: true
           # 关键词扫描时回看的消息条数上限（条目自身的 scanDepth 再在其上收窄）
@@ -30,15 +36,28 @@
           # 未命名条目的兜底名
           unnamedLabel: '(未命名条目)'
 
+          # 子 AGENT（session.header.origin='subagent'）用哪几本：
+          # inherit=true → 主 AGENT 的 paths + 这里的 paths；
+          # inherit=false → 子 AGENT 只用这里的 paths。
+          subagent:
+            inherit: true
+            paths: []
+
+          # 按 agentPreset 精确指定，优先级高于 subagent：
+          # presets:
+          #   coding:
+          #     inherit: false
+          #     paths: [/abs/path/coding-book.json]
+          presets: {}
+
         # ---- 模式 1：溢出安全阀 ----
         mode1:
-          # 触发强制压缩的用量比例
+          # 旧键：未显式配置 watermark.compactRatio / emergencyRatio 时的回退值
           hardLimitRatio: 0.9
-          # 触发紧急处理的比例（记为 context-overflow 而非 pressure）
           emergencyRatio: 0.98
-          # 有 ctx.compaction 时是否委托它做压力压缩
+          # 有 ctx.compaction 时是否允许压缩
           delegateCompaction: true
-          # 宿主不报窗口时的兜底窗口值（0 = 不兜底，安全阀不生效）
+          # watermark.windowTokens=0 且宿主不报窗口时的兜底窗口（0 = 不兜底）
           assumedWindow: 0
 
         # ---- 模式 2：规则路由 ----
@@ -57,22 +76,62 @@
           # 未命中任何规则时的默认形态：F1 或 F2
           defaultForm: F1
 
+        # ---- tokenizer.json 计量（增量）----
+        # 用 HuggingFace tokenizer.json 逐 surface 节点精确计数；
+        # 每步只切新增节点（按事件 seq 缓存），不是每步全量重算。
+        tokenizer:
+          enabled: true
+          # 留空 = $dataDir/tokenizer.json
+          path: ''
+          # 文件缺失时自动下载；置空字符串则只用手动放置的文件
+          autoDownload: 'https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/resolve/main/tokenizer.json'
+          # 每条消息除正文外的结构开销（角色、分隔符）
+          messageOverheadTokens: 4
+
+        # ---- 自定义系统提示词（面板编辑）----
+        # 注入在 system prompt 最开头（order=-1000）；内容为空则不注入。
+        customPrompt:
+          enabled: true
+          # 空 = $dataDir/system-prompt.txt
+          file: ''
+
+        # ---- 压缩判据（只作用于压缩请求）----
+        # 宿主的压缩请求会复用当前会话前缀，最后追加一条固定指令；
+        # 这里按 purpose=compaction 只改最后那条指令。
+        compactionPrompt:
+          enabled: true
+          # 空 = $dataDir/compaction-prompt.txt
+          file: ''
+          # append：追加在宿主固定指令之后；replace：替换宿主指令
+          mode: append
+          # 文件不存在时写入默认判据；保存空内容不会重新种回
+          seedDefault: true
+
         # ---- 压缩水位线（两档模式通用）----
-        # 先做确定性截断（不调模型），压不下去才委托宿主的压缩后端。
+        # 每次 pre-step 判定一次：
+        #   到 pruneRatio   → 先做确定性截断（不调模型），截完重新取数
+        #   到 softRatio    → 本轮自然结束后压缩
+        #   到 hardRatio    → 本步结束后停止任务，空闲时压缩
+        # 压缩统一用 ctx.compaction.compactNow（需要 agent 空闲）。
         watermark:
-          # 触发确定性截断的比例（用量 / 窗口）
-          pruneRatio: 0.7
-          # 触发委托压缩的比例；留空则退回 mode1.hardLimitRatio
+          # 确定性截断：只切过大的工具输出中段
+          pruneRatio: 0.5
+          # 软水位线：本轮结束压缩
+          softRatio: 0.55
+          # 硬水位线：停任务并压缩
+          hardRatio: 0.65
+          # 100% 对应的窗口；0 = 用宿主上报的窗口
+          windowTokens: 1048576
+          # 旧四档键，仅保留给离线判定函数；新流程用 soft/hard
           compactRatio: null
-          # 紧急档，委托时标记为 context-overflow；留空则退回 mode1.emergencyRatio
           emergencyRatio: null
-          # 一次截断至少要省下的比例，省不到只记告警（提示调水位线，不改行为）
+          # 一次截断至少要省下的比例，省不到只记告警（不改行为）
           minGainRatio: 0.02
-          # 取数方式：auto（优先宿主 token meter，失败退回字符估算）/ meter / estimate
+          # 取数方式：auto（tokenizer 优先，缺了用 meter）/ meter / estimate
           measure: auto
-          # 模式 2 是否允许委托宿主做摘要式压缩（默认不允许：本模式承诺全程 extractive）
+          # 模式 2 是否允许调用摘要压缩（默认不允许：本模式承诺全程 extractive）
           delegateInMode2: false
-          # 哪几档启用
+          # 水位线在哪些模式生效
           modes:
             1: true
             2: true
@@ -95,5 +154,5 @@
         metrics:
           # 是否记录计量（写入 $dataDir/metrics.jsonl 由宿主侧扩展决定）
           enabled: true
-          # 估算 token 的字符 / token 比（无 tokenizer 时的粗略估算）
+          # 无 tokenizer 且无 meter 时的字符 / token 比
           charsPerToken: 3.5

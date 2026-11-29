@@ -1,0 +1,18 @@
+{
+  "data": {
+    "id": "sub-book",
+    "name": "子书",
+    "description": "只注入子 AGENT 的世界书",
+    "enabled": true,
+    "entries": [
+      {
+        "id": "s1",
+        "name": "子条目",
+        "content": "SUB-ONLY：子 AGENT 专用的设定。",
+        "keywords": ["子关键词"],
+        "position": "TOP_OF_CHAT",
+        "enabled": true
+      }
+    ]
+  }
+}

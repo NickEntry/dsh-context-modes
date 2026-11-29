@@ -1,9 +1,11 @@
 # dsh-context-modes
 
-DeepSeek Harness 插件：**上下文管理模式（两档）** + **世界书**（kelivo JSON 格式）。
+DeepSeek Harness 插件：**上下文管理模式（两档）** + **tokenizer.json 增量计量** + **55% / 65% 两档压缩水位线** + **世界书**（kelivo JSON 格式，带 Web 管理面板）。
 
 - **模式 1 · 全量保留** —— 什么都不做，但有一个安全阀。
 - **模式 2 · 规则路由** —— 内容进来时就决定它的形态，永不事后改写。
+- **tokenizer 计量** —— 用 HuggingFace `tokenizer.json` 逐 surface 节点计数，每步只切新增节点。
+- **两档水位线** —— 55% 本轮结束压缩；65% 本步结束停任务再压缩；100% = `windowTokens`（默认 1048576）。
 
 用途：验证「长线任务里，上下文该不该被改写、由谁在什么时刻决定形态」这条路线在真实宿主上是否稳定。
 
@@ -165,31 +167,120 @@ ctx_mode({ mode: 2, reason: "工具输出占大头" })
 
 ## 2.4 水位线（两档通用）
 
-水位线只回答一个问题：**当前用量该走哪一档**。档位从低到高：
+每次 `agent/pre-step` 判一次，按用量分三段：
 
-| 档 | 触发线 | 动作 | 是否调模型 |
-|---|---|---|---|
-| 不动 | < `pruneRatio` | 什么都不做 | 否 |
-| 确定性截断 | ≥ `pruneRatio` | 把过大的工具输出换成「头 + 省略标记 + 尾」 | **否** |
-| 委托压缩 | ≥ `compactRatio` | 交给 `ctx.compaction` | 看后端 |
-| 紧急 | ≥ `emergencyRatio` | 同上，trigger 记为 `context-overflow` | 看后端 |
+| 档 | 触发线 | 动作 | 压缩时机 | 是否调模型 |
+|---|---|---|---|---|
+| 不动 | < `pruneRatio` | 什么都不做 | — | 否 |
+| 确定性截断 | ≥ `pruneRatio` | 把过大的工具输出换成「头 + 省略标记 + 尾」 | 立即 | **否** |
+| 轮末压缩 | ≥ `softRatio`（默认 0.55） | 本轮自然结束后压缩 | `turn/end` 之后、agent 空闲时 | 看后端 |
+| 停任务并压缩 | ≥ `hardRatio`（默认 0.65） | 本步结束后停止本轮，空闲时压缩 | `agent/status = idle` | 看后端 |
 
-关键在顺序：**先截断，截完重新取数，再决定要不要委托。** 确定性截断不调模型，常常一步就把压力压回线下，于是后面的摘要式压缩根本不触发——这比"先摘要、再来修剪工具输出"便宜得多。
+三条边界：
 
-取数两条路，都要说清是哪一条：
+- **截断先跑。** 截完重新取数；掉回 `softRatio` 以下就不再调模型。确定性截断常常一步就把压力压回去。
+- **硬档停任务**用 `agent.cancel({ kind: 'hook', reason }, { keepInbox: true })`：当前工具/思考已经结束，不会再发下一次模型请求；排队输入保留。
+- **压缩统一走 `ctx.compaction.compactNow(agent, signal)`。** 它要求 agent 空闲，所以放在 `agent/status === 'idle'` 里执行，不在 `session/event` 里同步压缩（那会和轮次收尾抢同一段 surface）。
 
-- `ctx.tokenMeter.measure(session)`：可能锚定在最近一次真实 provider usage 上（`baseline.kind === 'usage'`），这是首选
-- 字符估算（`charsPerToken`）：meter 缺失或抛错时的退路。已知故障是 meter 的适配器少一个方法会抛 TypeError，插件只降级一次、之后不再每步重试
+`windowTokens` 是 100% 的分母：默认 `1048576`（1M），配 0 则改用宿主上报的窗口。窗口未知时水位线不生效，状态里写明「宿主未报窗口」。
 
-参数写在 `watermark:` 块里（见 `cordis.patch.yml`）。`compactRatio` / `emergencyRatio` 留空时退回 `mode1.hardLimitRatio` / `mode1.emergencyRatio`，老 profile 不用改写。
-
-**模式 2 默认不委托摘要式压缩**（`watermark.delegateInMode2: false`）：本模式的承诺是全程 extractive，硬塞一个摘要进去等于自己拆自己的台。需要给模式 2 配安全阀时再打开。
+**模式 2 默认不调用摘要压缩**（`watermark.delegateInMode2: false`）：本模式承诺全程 extractive，只做确定性截断与停任务。接管了提取式后端、压缩本身不调模型时才直接参与。
 
 **`minGainRatio` 不是开关。** 截断已经落地了，事后"不认账"没有意义；这个值只决定要不要告警。省得太少说明水位线在这条任务上没意义——该调的是水位线，不是把截断撤掉。
 
+### 2.4.1 tokenizer.json 增量计量
+
+`watermark.measure` 的三条路：
+
+1. `auto`（默认）：tokenizer 优先，缺了用宿主 `ctx.tokenMeter`。
+2. `meter`：只用宿主 meter。
+3. `estimate`：只用字符估算。
+
+tokenizer 的计数方式：
+
+- 读 `$dataDir/tokenizer.json`（或 `tokenizer.path`）；文件缺失且 `tokenizer.autoDownload` 非空时自动下载 **DeepSeek-V4.1-Flash-1017** 的 tokenizer.json 并缓存到磁盘。
+- 对当前 surface 的每个节点取该事件的消息文本，按 ByteLevel BPE 切一次，结果按事件 seq 缓存。**每一步只切新增节点**，老节点直接复用。
+- 图片、附件等非文本节点退回宿主 meter 的节点价格；工具/信封开销用 `measure().totalTokens - measure().surfaceTokens` 补齐，不重复计。
+- 支持 `added_tokens`：特殊标记命中固定算 1 个 token。
+- 只支持 `model.type = "BPE"` 与空 normalizer；其他格式明确报错并退回 meter，不静默算错。
+
+没有 tokenizer 文件时行为与旧版一致：meter → 字符估算。下载失败只记告警，不阻塞会话。
+
+### 2.4.2 世界书面板（Web）
+
+输入框左上角（`conversation.input.left`）有一个书本按钮，点开是管理窗口：
+
+- 每本书默认**收起**，展开状态只存在这次打开的窗口里，关掉就重置（不落盘）；
+- 每本书四个按钮：**新建条目**、**AGENT** 开关、**SUBAGENT** 开关、**删除**；
+- 每条目：**编辑**、**删除**、**启用**开关；展开后显示位置、关键词数量、常驻标记；
+- 新建/编辑在子窗口里完成：名称、位置、关键词（逗号分隔）、内容、常驻、启用；
+- 写回的是这本书自己的 JSON 文件，第一次写入前留一份 `<文件名>.bak`；
+- 删除整本书只允许受管目录里的文件（外部配置挂载的书只读）；
+- 搜索框按条目名 / 书名 / 位置过滤；
+- **导入**：选一个 kelivo JSON 文件，写进受管目录（默认 `$dataDir/worldbook/`，可用 `worldbook.dir` 改），立刻重载；
+- 开关条目：写入 `$dataDir/worldbook-overrides.json`，不改动 kelivo JSON 原文件；
+- 「重新加载」从磁盘重读所有世界书；
+- 不在本 AGENT 生效范围内的条目会标成「其他 AGENT」并灰显。
+
+受管目录开箱即用：把 `*.json` 丢进 `$DSH_HOME/context-modes/worldbook/` 就会被自动加载，不需要改 profile 配置。
+
+**AGENT / SUBAGENT 开关**按书生效，存在 `$dataDir/worldbook-targets.json`：关掉 AGENT 后主 AGENT 不再注入这本书，关掉 SUBAGENT 后子 AGENT 不再注入。默认值：只挂在 `worldbook.subagent.paths` 里的书默认只给子 AGENT，其余两边都开。
+
+数据走 Host 的 `/context-modes` RPC（`ctx.connection.rpc`），只有 owner 主体能读写。
+
+### 2.4.3 主 AGENT / 子 AGENT 用不同的世界书
+
+世界书先按会话选路径集合，再各自做关键词匹配：
+
+```yaml
+worldbook:
+  dir: ''                               # 受管目录，留空 = $dataDir/worldbook
+  paths: [/abs/main-book.json]          # 主 AGENT
+  subagent:
+    inherit: true                       # true: 主书 + 子书；false: 只用子书
+    paths: [/abs/sub-book.json]
+  presets:
+    coding:                             # agentPreset 精确匹配，优先级最高
+      inherit: false
+      paths: [/abs/coding-book.json]
+```
+
+判定顺序：`session.header.agentPreset` 精确匹配 → `session.header.origin === 'subagent'`（或带 `parentSession`）→ 主 AGENT。默认 `inherit: true`，所以不配置时仍然是旧行为（所有 AGENT 用同一套书）。
+
+提示词层（`BEFORE_SYSTEM_PROMPT` / `AFTER_SYSTEM_PROMPT`）按各会话自己的命中结果渲染，主 AGENT 与子 AGENT 并发时不会互相串台。
+
+### 2.4.4 自定义系统提示词（第二个按钮）
+
+书本按钮右边还有一个笔形按钮，点开是可滚动的文本框 + 底部「取消 / 保存」：
+
+- 内容注入在 **system prompt 最开头**：段顺序自适应 —— 读取宿主 `HARNESS_IDENTITY` 的档位（当前 `-1000`，就是 “You are an AI agent powered by DeepSeek Harness.” 那句），取 `min(-10000, 档位-1)`；读不到就退回 `-10000`。世界书 before 是 `-50`，也在后面；
+- 保存空内容（或纯空白）**不注入**，等价于关闭这一项；
+- 保存在 `$dataDir/system-prompt.txt`（可用 `customPrompt.file` 改路径），重启后仍在；
+- 保存后下一次模型请求生效，不需要重载插件。
+
+`ctx_status` 会显示当前解析出的 `order`。注意：如果某个 preset 注册了 `complete: true` 的系统提示词段，宿主会用那一段替换整个系统提示词（这是宿主的既有行为），此时本段不会出现。
+
+### 2.5 压缩判据（第三个按钮，只作用于压缩请求）
+
+先看宿主怎么压缩（`@deepseek-ai/dsh-compaction-basic`）：
+
+1. `agent/pre-step` 按阈值判断要不要压；超窗时走 `agent/request-error` 恢复；`/compact` 走 `compactNow`。
+2. `selectCompactableRange` 从 surface 挑一段可安全遮蔽的区间（保留尾部预算、不拆散 tool call/result 对）。
+3. `summarizeWithLlm` 发一次普通 `ctx.llm.stream()`：**前缀复用当前会话的 system prompt、tools 和被压缩区间**，最后追加一条固定的英文八段式指令，`purpose: 'compaction'`。
+4. 输出包进 `<compacted-summary>`，作为一条 `user/message` 替换原区间；原文仍在日志与归档里。
+
+宿主的固定指令没有配置项，所以本插件用 `llm/stream` waterfall 在 `purpose === 'compaction'` 时**只改最后一条 user 指令**：
+
+- `append`（默认）：保留宿主的结构要求，在末尾追加本判据；
+- `replace`：用本判据替换宿主指令，并补一句“只输出检查点正文、不要调用工具、不要提到这次压缩”。
+
+前缀（system/tools/历史）不动，KV 缓存仍然命中。判据存在 `$dataDir/compaction-prompt.txt`，模式存在同目录的 `.mode`；文件不存在时写入默认判据（从 kelivo 压缩世界书改写），保存空内容则不再注入。
+
+面板第三个按钮（上下箭头图标）可以编辑、切换模式，或直接**导入世界书 JSON**：会展开 `data.entries` 里所有 `constantActive` 条目、按顺序拼成一份判据。
+
 ---
 
-## 2.5 提取式检查点（可选后端）
+## 2.6 提取式检查点（可选后端）
 
 宿主的压缩后端（`ctx.compaction`）是可以换的。本插件带一个替换实现：把"调模型写摘要"换成"切片"。
 
@@ -304,13 +395,15 @@ fetch_archive(ref) → 追加一条新消息，内容为完整原文
         mode: 2
         worldbook:
           enabled: true
+          # 受管目录：留空 = $dataDir/worldbook，目录里的 *.json 自动加载
+          dir: ''
           paths:
             - /abs/path/your-worldbook.json
           inject: true
           defaultScanDepth: 4
 ```
 
-`paths` 可挂多本；同 `name` + `position` 的条目视为同一条，**后者覆盖前者**。
+`paths` 可挂多本；同 `name` + `position` 的条目视为同一条，**后者覆盖前者**。受管目录与 `paths` 会一起加载，面板里的「导入」只写受管目录。
 
 ### 4.2 注入位置 → 实现通道
 
@@ -349,9 +442,9 @@ worldbook_status({ probe: "关键词3" })     # 对一段文本干跑匹配，�
 
 **凡宿主没有提供合法通道的能力，插件不伪造、不静默失败，而是明确返回未实现或如实标注。**
 
-### 6.1 委托压缩依赖宿主 compaction
+### 6.1 压缩依赖宿主 compaction
 
-委托那一档在 `ctx.compaction` 缺失时**不生效**，`ctx_status` 会在「能力探测」段落里直接写出来。此时确定性截断仍然可用（那是我们自己的路径，不需要宿主提供压缩服务）。插件不会假装做了压缩。
+压缩入口 `ctx.compaction.compactNow` 在服务缺失时**不生效**，`ctx_status` 会在「能力探测」段落里直接写出来。此时确定性截断仍然可用（那是我们自己的路径，不需要宿主提供压缩服务）。插件不会假装做了压缩。
 
 ### 6.1.1 确定性截断依赖宿主 pruner
 
@@ -376,9 +469,15 @@ DSH 没有「把消息插到历史中段」的通道：
 
 `agent.inject()` 固定产生 user 角色消息。`entries[].role = ASSISTANT` 在 `TOP_OF_CHAT` / `AT_DEPTH` 等位置无法兑现。提示词层（`BEFORE_SYSTEM_PROMPT` / `AFTER_SYSTEM_PROMPT`）没有角色概念，也不受影响。
 
-### 6.4 token 计量是字符估算
+### 6.4 token 计数依赖 tokenizer.json 与实际消息文本
 
-宿主没有稳定暴露 tokenizer 给插件，`ctx.tokenMeter` 本身也是启发式（四字符一 token，官方标注对 CJK 与 JSON Schema 偏低）。本插件的取数顺序是 **meter 优先、字符估算兜底**，两条路都不等于精确 token 数，`ctx_status` 会写明这一步用的是哪一条。
+装了 tokenizer.json 时，正文按真实词表计数；工具 schema、信封、图片这些不在消息文本里的部分仍然用宿主 meter 的差值补齐。因此：
+
+- 图片、附件节点用的是 meter 的节点价格，不是视觉 token 的精确账单；
+- 每条消息固定加 `messageOverheadTokens`（默认 4）近似角色与分隔符，不是 provider 的逐字序列化；
+- 没装 tokenizer.json、或文件格式不支持时，取数顺序退回 **meter → 字符估算**，`ctx_status` 会写明用的是哪一条。
+
+对 CJK 来说这已经比四字符一 token 的启发式准得多，但它仍不是计费级精确值。
 
 ### 6.5 归档层无脱敏
 
@@ -386,7 +485,7 @@ DSH 没有「把消息插到历史中段」的通道：
 
 ### 6.6 提取式后端未在真实宿主上跑过
 
-§2.5 那条后端路径的**类机制**已经拿真的 0.2.1-rc.2 宿主包验过（能继承、能接管、`summarize()` 返回形状被接受、检查点比原文小），但**没有在完整的 dsh 宿主里跑过一次真实压缩**——开发机上没有能跑起来的宿主。要升级这条证据，得在一台装好 dsh 的机器上触发一次真实压缩，确认 `compaction/summary` 落地的节点里装的是头尾切片而不是模型写的摘要。
+§2.6 那条后端路径的**类机制**已经拿真的 0.2.1-rc.2 宿主包验过（能继承、能接管、`summarize()` 返回形状被接受、检查点比原文小），但**没有在完整的 dsh 宿主里跑过一次真实压缩**——开发机上没有能跑起来的宿主。要升级这条证据，得在一台装好 dsh 的机器上触发一次真实压缩，确认 `compaction/summary` 落地的节点里装的是头尾切片而不是模型写的摘要。
 
 ---
 
@@ -394,8 +493,9 @@ DSH 没有「把消息插到历史中段」的通道：
 
 ```sh
 node test/run-tests.mjs           # 纯逻辑 + mock 宿主加载 + 工具面 + 泄露检查
-node test/verify-delegation.mjs   # 带 compaction 能力的 mock 宿主：委托路径与参数形状
-node test/verify-watermark.mjs    # 水位线档位、截断先于委托、meter 降级、锚点重置
+node test/verify-delegation.mjs   # 带 compaction 能力的 mock 宿主：停任务/compactNow/世界书分组
+node test/verify-watermark.mjs    # 水位线分段、截断先于压缩、meter 降级、锚点重置
+node test/verify-tokenizer.mjs    # tokenizer.json 计数、added_tokens、不支持格式的拒绝
 
 # 可选：拿真的宿主包验「接管压缩后端」这条路（需要一份装了宿主包的目录）
 DSH_PKGS=/path/to/host node test/verify-watermark.mjs
@@ -492,7 +592,7 @@ engines.dsh: ^0.1.5-rc.1 || ^0.2.0-rc.2 || ^0.2.1-rc.2 || ^0.2.2-alpha.3
 
 **只做这一步就够。** 水位线、确定性截断、F2、世界书都在这一条安装路径里，不需要改 profile。
 
-**要用提取式检查点（§2.5）才需要多做一步**：把自带的压缩后端（`@deepseek-ai/dsh-compaction-basic`）关掉，本插件会自动接管空位。没关掉时它只报告「已被占用，不抢」，不会硬抢——那样连自带的摘要压缩也不会坏。
+**要用提取式检查点（§2.6）才需要多做一步**：把自带的压缩后端（`@deepseek-ai/dsh-compaction-basic`）关掉，本插件会自动接管空位。没关掉时它只报告「已被占用，不抢」，不会硬抢——那样连自带的摘要压缩也不会坏。
 
 ---
 
@@ -500,8 +600,8 @@ engines.dsh: ^0.1.5-rc.1 || ^0.2.0-rc.2 || ^0.2.1-rc.2 || ^0.2.2-alpha.3
 
 1. **脱敏未实现**（§3.4）。上生产前必须补写入时刻的模式匹配脱敏。
 2. **模式 2 只有两条规则路径是硬的**。重复读取依赖工具参数里出现 `path` / `url` 之类的字段；不同宿主的工具命名不同，需要按实际工具面调 `readTargetPath` 的候选键。
-3. **世界书只支持静态文件**。没有实现条目热更新（`worldbook_status({reload:true})` 可手动重载）。
-4. **token 计量是估算**，未接入 `ctx.tokenMeter`。
+3. **世界书只支持静态文件**。条目开关存在 `worldbook-overrides.json`，但改文件内容本身需要重新加载（面板的「重新加载」或 `worldbook_status({reload:true})`）。
+4. **token 计数不是计费级精确值**。正文按 tokenizer.json 计数，工具 schema、信封、图片仍用宿主 meter 的差值补齐（§6.4）。
 5. **健康度里的部分指标不可得**。语义停滞、目标偏移需要 embedding 或第二个模型调用，本插件不做，因此这两项不出现在报告里（而不是填 0 假装健康）。
 
 ---
