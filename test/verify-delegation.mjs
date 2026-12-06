@@ -11,6 +11,7 @@
 
 import plugin from '../lib/index.js'
 import { COMPACTION_MARK } from '../lib/compaction-prompt.js'
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -347,31 +348,39 @@ section('D. 世界书注入通道')
   })
   const session = { id: 's14', snapshotEvents: () => [] }
   // 用「条目3」（TOP_OF_CHAT，关键词5）与「条目4」（AT_DEPTH，这是关键词）——
-  // 它们走 agent.inject() 历史注入通道。
-  // 「条目2」是 BEFORE_SYSTEM_PROMPT，走 systemPrompt 通道，不在本节断言范围内。
+  // 关键词条目统一走 pre-step 的 decision.messages，本轮请求直接带上。
+  // 「条目2」虽是 BEFORE_SYSTEM_PROMPT，但它是关键词条目，走同一条通道：
+  // 宿主的 systemPrompt.assemble() 早于 agent/pre-step，提示词层拿不到本轮用户输入。
   h.emit('session/event', session, {
     type: 'user/message', seq: 0, time: 1,
     data: { role: 'user', content: '这里有关键词5', source: { kind: 'user' } },
   })
   const agent = { session, inject: (m) => { h.injected.push(m); return true } }
-  for (const fn of h.listeners.get('agent/pre-step') ?? []) {
-    await fn({ agent, messages: [], turn: 1, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+  const runStep = async () => {
+    let decision
+    for (const fn of h.listeners.get('agent/pre-step') ?? []) {
+      decision = await fn(
+        { agent, messages: [], turn: 1, step: 1, signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages: [] }),
+      )
+    }
+    return decision
   }
-  const hit = h.injected.find((m) => String(m?.content ?? '').includes('世界书:'))
-  ok('关键词命中的条目被注入历史', Boolean(hit), JSON.stringify(h.injected).slice(0, 200))
+  const first = await runStep()
+  const messages = first?.messages ?? []
+  const hit = messages.find((m) => String(m?.content ?? '').includes('世界书:'))
+  ok('关键词命中的条目进入本轮请求', Boolean(hit), JSON.stringify(messages).slice(0, 200))
   ok(
     '注入块标注了来源书与条目名',
     String(hit?.content ?? '').includes('世界书示例') && String(hit?.content ?? '').includes('条目3'),
     String(hit?.content ?? '').slice(0, 120),
   )
   ok('历史注入声明了来源 kind', hit?.source?.kind === 'dsh-context-modes', JSON.stringify(hit?.source))
+  ok('不再走 agent.inject（它排给下一次 pre-step）', h.injected.length === 0, JSON.stringify(h.injected).slice(0, 120))
 
   // 幂等：同一条目不重复注入
-  const before = h.injected.length
-  for (const fn of h.listeners.get('agent/pre-step') ?? []) {
-    await fn({ agent, messages: [], turn: 1, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
-  }
-  ok('同一窗口内世界书不重复注入（幂等）', h.injected.length === before, `before=${before} after=${h.injected.length}`)
+  const again = await runStep()
+  ok('同一窗口内世界书不重复注入（幂等）', (again?.messages ?? []).length === 0, `after=${(again?.messages ?? []).length}`)
 }
 
 {
@@ -389,16 +398,70 @@ section('D. 世界书注入通道')
     data: { role: 'user', content: '这里有关键词3', source: { kind: 'user' } },
   })
   const agent = { session, inject: () => true }
+  let decision
   for (const fn of h.listeners.get('agent/pre-step') ?? []) {
-    await fn({ agent, messages: [], turn: 1, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    decision = await fn(
+      { agent, messages: [], turn: 1, step: 1, signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
   }
   const secBefore = h.sections.find((s) => s.name === 'dsh-context-modes/worldbook-before')
   const secAfter = h.sections.find((s) => s.name === 'dsh-context-modes/worldbook-after')
   const textBefore = typeof secBefore?.text === 'function' ? secBefore.text({ session }) : ''
   const textAfter = typeof secAfter?.text === 'function' ? secAfter.text({ session }) : ''
-  ok('BEFORE_SYSTEM_PROMPT 条目进入提示词层', textBefore.includes('条目2'), textBefore.slice(0, 120))
   ok('AFTER_SYSTEM_PROMPT 常驻条目进入提示词层', textAfter.includes('这里是条目名称示例'), textAfter.slice(0, 120))
+  ok('关键词条目不再进提示词层（改走本轮请求）', !textBefore.includes('条目2'), textBefore.slice(0, 120))
+  const requested = (decision?.messages ?? []).map((m) => String(m?.content ?? '')).join('\n')
+  ok('BEFORE_SYSTEM_PROMPT 的关键词条目落到本轮请求', requested.includes('条目2'), requested.slice(0, 120))
   ok('提示词层顺序为 before=-50 / after=150', secBefore?.order === -50 && secAfter?.order === 150, `${secBefore?.order}/${secAfter?.order}`)
+}
+
+{
+  // 常驻条目配在对话历史位置上时，仍要落到本轮请求 —— 两条通道各管一段，
+  // 不能因为它是常驻就被提示词层挡在门外、又被历史层过滤掉。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ctxmodes-wbpos-'))
+  const file = path.join(dir, 'book.json')
+  fs.writeFileSync(file, JSON.stringify({
+    version: 1,
+    type: 'lorebook',
+    data: {
+      id: 'pos-book',
+      name: '位置书',
+      enabled: true,
+      entries: [
+        {
+          id: 'const-top',
+          name: '常驻顶部',
+          enabled: true,
+          priority: 0,
+          position: 'TOP_OF_CHAT',
+          content: 'CONST-TOP 正文',
+          keywords: [],
+          constantActive: true,
+        },
+      ],
+    },
+  }, null, 2))
+
+  const h = makeHost()
+  plugin.apply(h.ctx, {
+    tokenizer: { enabled: false },
+    mode: 1,
+    dataDir: path.join(dir, 'data'),
+    worldbook: { paths: [file], inject: true, defaultScanDepth: 4 },
+  })
+  const session = { id: 's16', snapshotEvents: () => [] }
+  const agent = { session, inject: () => true }
+  let decision
+  for (const fn of h.listeners.get('agent/pre-step') ?? []) {
+    decision = await fn(
+      { agent, messages: [], turn: 1, step: 1, signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+  }
+  const text = (decision?.messages ?? []).map((m) => String(m?.content ?? '')).join('\n')
+  ok('常驻 + TOP_OF_CHAT 落到本轮请求', text.includes('CONST-TOP'), text.slice(0, 120))
+  fs.rmSync(dir, { recursive: true, force: true })
 }
 
 // ═══════════════════════════════════════════════
@@ -424,9 +487,14 @@ section('E. 主 AGENT / 子 AGENT 用不同的世界书')
       data: { role: 'user', content: text, source: { kind: 'user' } },
     })
     const agent = { session, status: 'idle', inject: (m) => { h.injected.push(m); return true } }
+    let decision
     for (const fn of h.listeners.get('agent/pre-step') ?? []) {
-      await fn({ agent, messages: [], turn: 1, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+      decision = await fn(
+        { agent, messages: [], turn: 1, step: 1, signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages: [] }),
+      )
     }
+    return (decision?.messages ?? []).map((m) => String(m?.content ?? '')).join('\n')
   }
 
   const mainSession = {
@@ -435,20 +503,17 @@ section('E. 主 AGENT / 子 AGENT 用不同的世界书')
     header: { id: 's-main' },
     surface: { nodes: [], replaceGeneration: 0, contentGeneration: 0 },
   }
-  await run(mainSession, '主关键词')
-  const mainInjected = h.injected.map((m) => String(m.content)).join('\n')
+  const mainInjected = await run(mainSession, '主关键词')
   ok('主 AGENT 注入主书条目', mainInjected.includes('MAIN-ONLY'), mainInjected.slice(0, 120))
   ok('主 AGENT 不注入子书条目', !mainInjected.includes('SUB-ONLY'))
 
-  h.injected.length = 0
   const subSession = {
     id: 's-sub',
     snapshotEvents: () => [],
     header: { id: 's-sub', origin: 'subagent', parentSession: 's-main' },
     surface: { nodes: [], replaceGeneration: 0, contentGeneration: 0 },
   }
-  await run(subSession, '子关键词')
-  const subInjected = h.injected.map((m) => String(m.content)).join('\n')
+  const subInjected = await run(subSession, '子关键词')
   ok('子 AGENT 注入子书条目', subInjected.includes('SUB-ONLY'), subInjected.slice(-200))
   ok('inherit=false 时子 AGENT 不继承主书', !subInjected.includes('MAIN-ONLY'))
 }

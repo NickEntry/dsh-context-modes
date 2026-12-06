@@ -402,15 +402,19 @@ fetch_archive(ref) → 追加一条新消息，内容为完整原文
 
 `paths` 可挂多本；同 `name` + `position` 的条目视为同一条，**后者覆盖前者**。受管目录与 `paths` 会一起加载，面板里的「导入」只写受管目录。
 
-### 4.2 注入位置 → 实现通道
+### 4.2 注入时机与通道
 
-| `position` | 实现通道 | 保真度 |
+两条通道二选一，判据是 `wantsPrompt()`：只有「常驻且位置在系统提示词前后」的条目走提示词层，其余全部走本轮请求。
+
+| 条目 | 通道 | 生效时机 |
 |---|---|---|
-| `BEFORE_SYSTEM_PROMPT` | `ctx.systemPrompt.section({ order: -50 })` | ✅ 精确 |
-| `AFTER_SYSTEM_PROMPT` | `ctx.systemPrompt.section({ order: 150 })` | ✅ 精确 |
-| `TOP_OF_CHAT` | `agent.inject()`（追加为 user 消息） | ⚠️ 见 §6.2 |
-| `BOTTOM_OF_CHAT` | `agent.inject()`（追加为 user 消息） | ⚠️ 见 §6.2 |
-| `AT_DEPTH` | `agent.inject()`（追加为 user 消息） | ⚠️ 见 §6.2 |
+| 常驻，`position` 是 `BEFORE_SYSTEM_PROMPT` / `AFTER_SYSTEM_PROMPT` | `ctx.systemPrompt.section({ order: -50 / 150 })` | 本次请求，首轮即是 |
+| 关键词条目（任意 `position`） | `agent/pre-step` 改写 `decision.messages` | 本次请求，首轮即是 |
+| 常驻，但 `position` 是 `TOP_OF_CHAT` / `BOTTOM_OF_CHAT` / `AT_DEPTH` | 同上 | 本次请求，首轮即是 |
+
+提示词层那两段文字在每次 `systemPrompt.assemble()` 时**就地重算**，不读 pre-step 留下的缓存。宿主的顺序是 assemble 在前、`agent/pre-step` 在后（`agent-loop/src/agent.ts:295` 早于 `:297`），读缓存会让提示词永远落后一轮，首轮是空的。
+
+关键词条目为什么不能进提示词层，见 §6.2。
 
 ### 4.3 检查
 
@@ -449,12 +453,14 @@ worldbook_status({ probe: "关键词3" })     # 对一段文本干跑匹配，�
 
 DSH 没有「把消息插到历史中段」的通道：
 
-- `agent.inject()` 追加为 user 角色消息，只能落到**尾部**（文档：appends durable context the NEXT model request sees）；
+- `agent.inject()` 追加为 user 角色消息，只能落到尾部；而且它排的是**下一次** pre-step，赶不上本次请求；
 - 历史中段插入只能靠 `compactRegion` 的 replace，而它必须覆盖一段完整区间，会把被覆盖的内容一并吞掉。
 
-本插件的处理：这三类位置统一走 `agent.inject()`，落到**压缩块之后、当前轮之前**。
+本插件的处理：这三类位置，以及所有关键词条目，统一在 `agent/pre-step` 里改写 `decision.messages`，落到**压缩块之后、当前轮之前**，本次请求直接带上。
 
-这与 kelivo 的 `AT_DEPTH` 语义**不等价**：`AT_DEPTH=3` 期望插到倒数第 3 条消息处，本实现只能插到尾部。`injectDepth` 因此只被解析与保留，不参与定位。这是已知偏差，不是 bug。
+这与 kelivo 的 `AT_DEPTH` 语义**不等价**：`AT_DEPTH=3` 期望插到倒数第 3 条消息处，本实现只能插到当前轮之前。`injectDepth` 因此只被解析与保留，不参与定位。这是已知偏差，不是 bug。
+
+关键词条目即使配成 `BEFORE_SYSTEM_PROMPT` / `AFTER_SYSTEM_PROMPT` 也走这条通道。宿主的 `systemPrompt.assemble()` 早于 `agent/pre-step`，那一刻本轮用户消息还在 inbox claim 出来的局部变量里，插件拿不到；等 pre-step 能看见它时，系统提示词已经组装完了。要让关键词命中也精确落进系统提示词，得让宿主把 claim 到的消息放进 `AssembleContext`——那是 DSH 侧的改动，不是本插件能单方面解决的。常驻条目不受这条限制，它们不看历史，就地算即得。
 
 ### 6.3 `role` 字段不生效于历史内注入
 
