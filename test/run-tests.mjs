@@ -685,6 +685,101 @@ for (const rel of scanTargets) {
 }
 
 // ═══════════════════════════════════════════════════════════
+section('7. 配置补全与格式校验')
+
+{
+  // 空配置：全部用默认值补全，不告警
+  const { config, warnings, errors } = plugin.normalizeConfig({})
+  eq('空配置补全为默认模式', config.mode, 1)
+  eq('空配置补全世界书开关', config.worldbook.enabled, true)
+  eq('空配置补全水位线', config.watermark.hardRatio, 0.65)
+  eq('空配置无告警', warnings.length, 0)
+  eq('空配置无错误', errors.length, 0)
+}
+
+{
+  // 未知键：忽略并告警，已知项照常生效
+  const { config, warnings } = plugin.normalizeConfig({
+    mode: 2,
+    worldbook: { paths: [], futureKnob: true },
+    totallyNewSection: { a: 1 },
+  })
+  eq('顶层未知项不进入配置', 'totallyNewSection' in config, false)
+  eq('嵌套未知项不进入配置', 'futureKnob' in config.worldbook, false)
+  eq('已知项照常生效', config.mode, 2)
+  eq('未知项各记一条告警', warnings.filter((w) => w.includes('未知配置项')).length, 2)
+}
+
+{
+  // 类型不符：回落默认值并告警
+  const { config, warnings } = plugin.normalizeConfig({
+    mode: '2',
+    worldbook: { enabled: 'yes', paths: 'not-an-array' },
+    watermark: { softRatio: 'high' },
+  })
+  eq('mode 类型不符回落默认', config.mode, 1)
+  eq('worldbook.enabled 类型不符回落默认', config.worldbook.enabled, true)
+  eq('worldbook.paths 类型不符回落空数组', Array.isArray(config.worldbook.paths), true)
+  eq('watermark.softRatio 类型不符回落默认', config.watermark.softRatio, 0.55)
+  ok('类型不符各记一条告警', warnings.filter((w) => w.includes('应为')).length >= 4, JSON.stringify(warnings))
+}
+
+{
+  // 组合矛盾：单看合法、放在一起讲不通时整组回落
+  const { config, warnings } = plugin.normalizeConfig({
+    watermark: { softRatio: 0.8, hardRatio: 0.6 },
+    mode2: { smallThreshold: 9000, largeThreshold: 100, hugeThreshold: 50 },
+  })
+  eq('软线高于硬线时整组回落 soft', config.watermark.softRatio, 0.55)
+  eq('软线高于硬线时整组回落 hard', config.watermark.hardRatio, 0.65)
+  eq('阈值倒序时整组回落 small', config.mode2.smallThreshold, 2000)
+  ok('组合矛盾有告警', warnings.some((w) => w.includes('必须')), JSON.stringify(warnings))
+}
+
+{
+  // 路径数组里的脏元素丢弃，保留可用的
+  const { config, warnings } = plugin.normalizeConfig({ worldbook: { paths: ['ok.json', 42, '  '] } })
+  eq('路径数组只留非空字符串', JSON.stringify(config.worldbook.paths), '["ok.json"]')
+  ok('脏路径元素有告警', warnings.some((w) => w.includes('不是非空字符串')), JSON.stringify(warnings))
+}
+
+{
+  // 根节点完全不可用：报错，并按默认配置继续跑
+  const { config, errors } = plugin.normalizeConfig('nonsense')
+  eq('非对象配置记一条错误', errors.length, 1)
+  ok('错误指出实际类型', errors[0].includes('string'), errors[0])
+  eq('仍给出可用配置', config.mode, 1)
+}
+
+{
+  // 世界书：坏条目报错丢弃，好条目照常加载
+  const res = lorebook.normalizeBook({
+    type: 'lorebook',
+    data: {
+      name: '校验书',
+      entries: [
+        { name: '好的', content: '正常内容', position: 'AFTER_SYSTEM_PROMPT' },
+        { name: '坏的' },
+        { name: '位置写错', content: '内容', position: 'NOWHERE' },
+        'not-an-object',
+      ],
+    },
+  }, {})
+  eq('可用条目数', res.entries.length, 2)
+  ok('缺 content 计入错误', res.errors.some((e) => e.includes('缺少必需字段 content')), JSON.stringify(res.errors))
+  ok('非对象条目计入错误', res.errors.some((e) => e.includes('不是对象')), JSON.stringify(res.errors))
+  ok('位置非法给告警', res.warnings.some((w) => w.includes('position')), JSON.stringify(res.warnings))
+  eq('位置非法回落到默认', res.entries.find((e) => e.name === '位置写错').position, 'AFTER_SYSTEM_PROMPT')
+}
+
+{
+  // 世界书：整本不可用时明确报错
+  const res = lorebook.normalizeBook({ type: 'lorebook', data: { name: '空书' } }, {})
+  eq('缺 entries 时无书', res.book, null)
+  ok('缺 entries 有明确错误', res.errors.some((e) => e.includes('data.entries')), JSON.stringify(res.errors))
+}
+
+// ═══════════════════════════════════════════════════════════
 console.log(`\n══════════════════════════════════════`)
 console.log(`通过 ${pass} / 失败 ${fail}`)
 if (failures.length) {
