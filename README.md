@@ -11,6 +11,17 @@ DeepSeek Harness 插件：**上下文管理模式（两档）** + **tokenizer.js
 
 > 关于本插件的更大设计背景，见文末「姊妹仓库」。
 
+## 适配版本
+
+不声明 `engines.dsh`。写死版本区间的话，宿主一升级整个 bundle 就被跳过（`skipping profile bundle ... is incompatible with dsh ...`），所有功能当场消失，而提示只在启动日志里出现一次——比运行时降级糟得多。
+
+| DSH 版本 | 状态 |
+|---|---|
+| `0.2.3-alpha.4` | 已适配 |
+| `0.3.0-rc.1` | 已适配 |
+
+「已适配」指的是它实际用到的面：`ctx.systemPrompt.section`、`ctx.tools.register`、`ctx.compaction.compactNow` / `compactRegion`、`ctx.tokenMeter`、`ctx.connection.rpc`（通道注册必须同时注入 `webServer`），以及 `agent/pre-step`、`agent/status`、`agent/turn-stopping`、`llm/stream`、`session/event`、`tools/post-execute` 这些事件。0.3.0-rc.1 上这些面都在；缺了哪个，对应功能自己退场并记 warning，不会把宿主带崩。
+
 ---
 
 ## 1. 安装
